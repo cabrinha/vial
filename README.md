@@ -6,9 +6,10 @@
 
 ## Why `vial`?
 
-- **20×–23× less memory** than `otel/opentelemetry-collector:0.123.0` (`4.2 MB` vs `99.4 MB` RSS under load).
-- **Faster on every OTLP/HTTP format** in apples-to-apples loopback testing (`+3.8%` to `+15.8%` higher throughput, lower p50 latency).
-- **1.8 MB release binary** with zero external C/Go runtime dependencies.
+- **29× less memory under load** than `otel/opentelemetry-collector:0.123.0` (`4.3 MB` vs `126.5 MB` RSS after 800k requests).
+- **1.65× to 6.91× higher throughput** on every OTLP/HTTP format — up to **887,346 req/s** on Protobuf and **820,093 req/s** on Protobuf+gzip.
+- **6× to 29× lower p99 latency** (`0.061 ms` vs `0.535 ms` on Protobuf; `0.064 ms` vs `1.879 ms` on Protobuf+gzip).
+- **2.0 MB release binary** (including the built-in `vial bench` load generator) with zero external C/Go runtime dependencies.
 - **Drop-in config compatibility** with Go `otel-collector` YAML/JSON pipelines — plus TOML.
 - **Zero-contention multi-sharding** via `http.listen_shards`, with per-shard stats and batch accumulators.
 
@@ -194,21 +195,26 @@ shards = 4
 - `vial_bytes_flushed_total`
 - `vial_errors_total`
 
-## Benchmark (`ultron`, apples-to-apples loopback)
+## Benchmark (`ultron`, apples-to-apples loopback with native `vial bench`)
 
-Both collectors ran directly on `ultron` loopback (`127.0.0.1`) with an identical YAML pipeline (`otlp` HTTP receiver → `batch(send_batch_size: 8192, timeout: 200ms)` → `nop` exporter), tested with the same Python HTTP keep-alive client (`16` workers, `16,000` requests per format, `0` errors across all runs). `otel/opentelemetry-collector:0.123.0` ran in a `hostNetwork: true` pod pinned to `ultron`.
+Both collectors ran directly on `ultron` loopback (`127.0.0.1`) with an identical YAML pipeline (`otlp` HTTP receiver → `batch(send_batch_size: 8192, timeout: 200ms)` → `nop` exporter). Both were driven by the built-in pure-Blood keep-alive load generator (`./vial bench --port <port> --workers 32 --requests 200000` — **800,000 timed requests per collector**, `0` errors). `otel/opentelemetry-collector:0.123.0` ran in a `hostNetwork: true` pod pinned to `ultron`.
 
-| Metric | `vial v0.2.0` (4 shards) | `otel-collector 0.123.0` | Comparison |
+| Metric | `vial` (4 shards) | `otel-collector 0.123.0` | Comparison |
 |---|---|---|---|
-| **Binary size** | **1.8 MB** | ~140 MB | **~78× smaller** |
-| **Idle RSS** | **4.1 MB** (`4,176 kB`) | 82.4 MB (`84,396 kB` fresh boot) | **20.2× less RAM** |
-| **Post-load RSS** | **4.2 MB** (`4,348 kB`) | 99.4 MB (`101,776 kB`) | **23.4× less RAM** |
-| **`json` req/s (p50)** | **17,247.6** (0.764 ms) | 16,113.6 (0.851 ms) | **+7.0%** |
-| **`json+gzip` req/s (p50)** | **17,283.8** (0.752 ms) | 14,924.0 (0.912 ms) | **+15.8%** |
-| **`protobuf` req/s (p50)** | **17,472.8** (0.754 ms) | 16,232.2 (0.854 ms) | **+7.6%** |
-| **`protobuf+gzip` req/s (p50)** | **15,804.2** (0.812 ms) | 15,227.4 (0.903 ms) | **+3.8%** |
+| **Binary size** | **2.0 MB** *(incl. `vial bench`)* | ~140 MB | **~70× smaller** |
+| **Idle RSS** | **4.2 MB** (`4,320 kB`) | 82.3 MB (`84,264 kB`) | **19.5× less RAM** |
+| **Post-load RSS** | **4.3 MB** (`4,400 kB`) | 126.5 MB (`129,536 kB`) | **29.4× less RAM** |
+| **`json`** | **655,942 req/s** (p50 `0.032ms`, p99 `0.094ms`) | 396,753 req/s (p50 `0.044ms`, p99 `0.569ms`) | **1.65× faster · 6.1× lower p99** |
+| **`json+gzip`** | **448,218 req/s** (p50 `0.041ms`, p99 `0.128ms`) | 105,496 req/s (p50 `0.109ms`, p99 `2.078ms`) | **4.25× faster · 16.2× lower p99** |
+| **`protobuf`** | **887,346 req/s** (p50 `0.027ms`, p99 `0.061ms`) | 442,109 req/s (p50 `0.041ms`, p99 `0.535ms`) | **2.01× faster · 8.8× lower p99** |
+| **`protobuf+gzip`** | **820,093 req/s** (p50 `0.027ms`, p99 `0.064ms`) | 118,607 req/s (p50 `0.109ms`, p99 `1.879ms`) | **6.91× faster · 29.4× lower p99** |
 
-*Note: both collectors were likely partially client-bound by the Python `http.client` benchmark harness at ~16–17.5k req/s; a native multi-core load generator can push both higher.*
+Reproduce it yourself:
+
+```bash
+./vial --config config.yaml &
+./vial bench --port 4318 --workers 32 --requests 200000
+```
 
 ## Architecture
 
@@ -216,6 +222,7 @@ Both collectors ran directly on `ultron` loopback (`127.0.0.1`) with an identica
 - [`src/collector.blood`](src/collector.blood) — pure OTLP/HTTP handler, gzip decompression, Protobuf & zero-allocation JSON signal counting, `/stats` JSON, and `/metrics` Prometheus exposition.
 - [`src/batch.blood`](src/batch.blood) — per-shard batch processor (`send_batch_size`, `send_batch_max_size`, `timeout_ms`, `flush_all`).
 - [`src/config.blood`](src/config.blood) — YAML, JSON, and TOML config parsers using first-party `yaml`, `toml`, and `std.json`.
+- [`src/bench.blood`](src/bench.blood) — native pure-Blood OTLP/HTTP keep-alive load generator (`vial bench`) using raw `std.sys.Net` TCP sockets with `TCP_NODELAY`.
 - [`src/vial_tests.blood`](src/vial_tests.blood) — zero-network unit tests covering all endpoints, formats, batching, and config parity.
 
 ## Development

@@ -1,0 +1,398 @@
+/// Native pure-Blood OTLP/HTTP keep-alive load generator (`vial bench`).
+/// Uses raw `std.sys.Net` TCP sockets with `TCP_NODELAY`, pre-built HTTP/1.1
+/// requests, zero per-request heap allocations, and `PoolTasks` worker threads.
+namespace vial
+
+/// Parsed CLI options for `vial bench`.
+@derive(Copy)
+pub struct BenchOptions {
+    pub port: u16 = 4318u16,
+    pub requests: u64 = 100_000u64,
+    pub workers: u64 = 16u64,
+}
+
+priv struct BenchResult {
+    pub name: str,
+    pub reqs: u64,
+    pub errors: u64,
+    pub elapsed_ms: u64,
+    pub rps: u64,
+    pub p50_us: u64,
+    pub p95_us: u64,
+    pub p99_us: u64,
+}
+
+priv fn parse_opt_u64(raw: str, min_val: u64, max_val: u64) -> Option<u64> {
+    let parsed_opt: Option<u64> = try { std.num.parse_u64(raw)? }
+    let .Some(v) = parsed_opt else { return .None }
+    if v >= min_val && v <= max_val { .Some(v) } else { .None }
+}
+
+/// Returns `Some(BenchOptions)` when `args[0] == "bench"`.
+pub fn parse_bench_args(args: [str]) -> Option<BenchOptions> {
+    if args.is_empty() || args[0] != "bench" {
+        return .None
+    }
+    let opts = BenchOptions {}
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        let has_next = i + 1u64 < args.len()
+        if has_next && a == "--port" {
+            if parse_opt_u64(args[i + 1u64], 1u64, 65535u64) is .Some(p) {
+                opts.port = p.to_u16()
+            }
+            i += 2u64
+        } else if has_next && a == "--requests" {
+            if parse_opt_u64(args[i + 1u64], 1u64, std.u64.MAX) is .Some(r) {
+                opts.requests = r
+            }
+            i += 2u64
+        } else if has_next && a == "--workers" {
+            if parse_opt_u64(args[i + 1u64], 1u64, 256u64) is .Some(w) {
+                opts.workers = w
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    .Some(opts)
+}
+
+priv fn build_bench_proto_metrics() -> Vec<u8> {
+    let dp: vitals.NumberDataPoint = vitals.NumberDataPoint.int(1700000000000000000u64, 1i64)
+    let m: vitals.Metric = vitals.Metric.sum("bench.counter", [dp])
+    let sm: vitals.ScopeMetrics = vitals.ScopeMetrics {
+        scope: otel.Scope.new("vial.bench", "0.2.0"),
+        metrics: [move m],
+    }
+    let rm: vitals.ResourceMetrics = vitals.ResourceMetrics {
+        resource: otel.Resource.with_service_name("vial-bench"),
+        scope_metrics: [move sm],
+    }
+    vitals.encode_export_metrics_request(vitals.ExportMetricsRequest {
+        resource_metrics: [move rm],
+    })
+}
+
+priv fn build_bench_json_metrics() -> Vec<u8> {
+    std.bytes.of_str("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"bench.counter\",\"sum\":{\"aggregationTemporality\":2,\"isMonotonic\":true,\"dataPoints\":[{\"timeUnixNano\":\"1700000000000000000\",\"asInt\":\"1\"}]}}]}]}]}")
+}
+
+priv fn build_http_post(port: u16, path: str, content_type: str, is_gzip: bool, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 256u64)
+    b.push_str("POST ")
+    b.push_str(path)
+    b.push_str(" HTTP/1.1\r\nHost: 127.0.0.1:")
+    b.push_u64(port.to_u64())
+    b.push_str("\r\nContent-Type: ")
+    b.push_str(content_type)
+    if is_gzip {
+        b.push_str("\r\nContent-Encoding: gzip")
+    }
+    b.push_str("\r\nContent-Length: ")
+    b.push_u64(body.len())
+    b.push_str("\r\nConnection: keep-alive\r\n\r\n")
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn is_http_200(resp: [u8]) -> bool {
+    if resp.len() < 12u64 {
+        return false
+    }
+    // Check "HTTP/1.1 200" (or "HTTP/1.0 200")
+    resp[9] == 50u8 && resp[10] == 48u8 && resp[11] == 48u8
+}
+
+priv fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let limit = buf.len() - 3u64
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i + 4u64)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn parse_content_length(headers: [u8]) -> u64 {
+    let text = std.text.from_utf8_lossy(headers)
+    for line in text.lines() {
+        let lower_match = line.len() >= 15u64 && std.text.eq_ignore_ascii_case(line[0..15], "content-length:")
+        if lower_match {
+            let val = line[15..line.len()].trim()
+            let parsed_opt: Option<u64> = try { std.num.parse_u64(val)? }
+            if parsed_opt is .Some(n) {
+                return n
+            }
+        }
+    }
+    0u64
+}
+
+priv fn recv_http_response(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    rx.clear()
+    let header_end: Option<u64> = .None
+    let expected_total: u64 = 0u64
+    while true {
+        let n = std.sys.Net.recv_upto(fd, mut rx, 4096u64)?
+        if n == 0u64 {
+            return false
+        }
+        if header_end is .None {
+            if find_header_end(rx.view_of()) is .Some(end_pos) {
+                header_end = .Some(end_pos)
+                let cl = parse_content_length(rx.view_of()[0..end_pos])
+                expected_total = end_pos + cl
+            }
+        }
+        if header_end is .Some(_) {
+            if rx.len() >= expected_total {
+                return is_http_200(rx.view_of())
+            }
+        }
+    }
+    false
+}
+
+priv fn loopback_addr(port: u16) -> std.sys.SocketAddr {
+    std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port)
+}
+
+priv fn run_worker(
+    port: u16,
+    req_bytes: [u8],
+    count: u64,
+    out_lat: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    err_counter: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock } {
+    let addr = loopback_addr(port)
+    let fd = std.sys.Net.connect(addr, .None) catch {
+        std.sys.IoError { .. } => {
+            err_counter.fetch_add(count, .Relaxed)
+            return
+        },
+    }
+    let rx = std.bytes.Bytes.with_capacity(4096u64)
+    let lats: Vec<u64> = Vec.with_capacity<u64>(count)
+    let errors: u64 = 0u64
+    let i: u64 = 0u64
+    while i < count {
+        let t0 = std.sys.Clock.now()
+        let ok = try {
+            std.sys.Net.send(fd, req_bytes)?
+            recv_http_response(fd, mut rx)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let dt_us = (std.sys.Clock.now() - t0) / 1000u64
+        lats.push(dt_us)
+        if !ok {
+            errors += 1u64
+        }
+        i += 1u64
+    }
+    std.sys.Net.close_quiet(move fd)
+    if errors > 0u64 {
+        err_counter.fetch_add(errors, .Relaxed)
+    }
+    std.sync.Shared.with_mutex(out_lat, { mut all =>
+        for v in lats {
+            all.push(v)
+        }
+    })
+}
+
+priv fn run_4_workers(
+    port: u16,
+    req_bytes: [u8],
+    count: u64,
+    out_lat: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    err_counter: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let t0 = fork {
+            let l0 = out_lat.share()
+            run_worker(port, req_bytes, count, l0, err_counter)
+            std.sync.Shared.release_mutex(move l0)
+        }
+        let t1 = fork {
+            let l1 = out_lat.share()
+            run_worker(port, req_bytes, count, l1, err_counter)
+            std.sync.Shared.release_mutex(move l1)
+        }
+        let t2 = fork {
+            let l2 = out_lat.share()
+            run_worker(port, req_bytes, count, l2, err_counter)
+            std.sync.Shared.release_mutex(move l2)
+        }
+        let t3 = fork {
+            let l3 = out_lat.share()
+            run_worker(port, req_bytes, count, l3, err_counter)
+            std.sync.Shared.release_mutex(move l3)
+        }
+        t0.join_ok()
+        t1.join_ok()
+        t2.join_ok()
+        t3.join_ok()
+    }
+}
+
+priv fn run_16_workers(
+    port: u16,
+    req_bytes: [u8],
+    count: u64,
+    out_lat: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    err_counter: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let g0 = fork {
+            let l0 = out_lat.share()
+            run_4_workers(port, req_bytes, count, l0, err_counter)
+            std.sync.Shared.release_mutex(move l0)
+        }
+        let g1 = fork {
+            let l1 = out_lat.share()
+            run_4_workers(port, req_bytes, count, l1, err_counter)
+            std.sync.Shared.release_mutex(move l1)
+        }
+        let g2 = fork {
+            let l2 = out_lat.share()
+            run_4_workers(port, req_bytes, count, l2, err_counter)
+            std.sync.Shared.release_mutex(move l2)
+        }
+        let g3 = fork {
+            let l3 = out_lat.share()
+            run_4_workers(port, req_bytes, count, l3, err_counter)
+            std.sync.Shared.release_mutex(move l3)
+        }
+        g0.join_ok()
+        g1.join_ok()
+        g2.join_ok()
+        g3.join_ok()
+    }
+}
+
+priv fn run_32_workers(
+    port: u16,
+    req_bytes: [u8],
+    count: u64,
+    out_lat: std.sync.Shared<std.sync.Mutex<Vec<u64>>>,
+    err_counter: std.sync.Atomic<u64>,
+) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let h0 = fork {
+            let l0 = out_lat.share()
+            run_16_workers(port, req_bytes, count, l0, err_counter)
+            std.sync.Shared.release_mutex(move l0)
+        }
+        let h1 = fork {
+            let l1 = out_lat.share()
+            run_16_workers(port, req_bytes, count, l1, err_counter)
+            std.sync.Shared.release_mutex(move l1)
+        }
+        h0.join_ok()
+        h1.join_ok()
+    }
+}
+
+priv fn run_bench_case(
+    name: str,
+    port: u16,
+    req_bytes: [u8],
+    total_reqs: u64,
+    workers: u64,
+) -> BenchResult needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    let eff_workers: u64 = if workers >= 32u64 { 32u64 } else if workers >= 16u64 { 16u64 } else if workers >= 4u64 { 4u64 } else { 1u64 }
+    let per_worker = total_reqs / eff_workers
+    let actual_total = per_worker * eff_workers
+    let warm_reqs = if per_worker > 200u64 { 200u64 } else { per_worker }
+
+    // Warmup (4 workers)
+    let warm_lat = std.sync.Shared.new_mutex(Vec.new<u64>())
+    let warm_errs = std.sync.Atomic.new(0u64)
+    run_4_workers(port, req_bytes, warm_reqs, warm_lat, warm_errs)
+    std.sync.Shared.release_mutex(move warm_lat)
+
+    // Timed run
+    let all_lat = std.sync.Shared.new_mutex(Vec.with_capacity<u64>(actual_total))
+    let err_counter = std.sync.Atomic.new(0u64)
+    let t_start = std.sys.Clock.now()
+    if eff_workers == 32u64 {
+        run_32_workers(port, req_bytes, per_worker, all_lat, err_counter)
+    } else if eff_workers == 16u64 {
+        run_16_workers(port, req_bytes, per_worker, all_lat, err_counter)
+    } else if eff_workers == 4u64 {
+        run_4_workers(port, req_bytes, per_worker, all_lat, err_counter)
+    } else {
+        run_worker(port, req_bytes, per_worker, all_lat, err_counter)
+    }
+    let elapsed_ns = std.sys.Clock.now() - t_start
+    let elapsed_ms = if elapsed_ns / 1_000_000u64 == 0u64 { 1u64 } else { elapsed_ns / 1_000_000u64 }
+    let errs = err_counter.load(.Relaxed)
+
+    let lats: Vec<u64> = std.sync.Shared.with_mutex(all_lat, { mut v =>
+        std.mem.take(mut v)
+    })
+    std.sync.Shared.release_mutex(move all_lat)
+    lats.sort()
+    let n = lats.len()
+    let p50 = if n > 0u64 { lats[n * 50u64 / 100u64] } else { 0u64 }
+    let p95 = if n > 0u64 { lats[n * 95u64 / 100u64] } else { 0u64 }
+    let p99 = if n > 0u64 { lats[if n > 1u64 { n * 99u64 / 100u64 } else { 0u64 }] } else { 0u64 }
+    let rps = if elapsed_ns > 0u64 { actual_total * 1_000_000_000u64 / elapsed_ns } else { 0u64 }
+
+    BenchResult { name: name.clone(), reqs: actual_total, errors: errs, elapsed_ms, rps, p50_us: p50, p95_us: p95, p99_us: p99 }
+}
+
+priv fn format_us_as_ms(us: u64) -> str {
+    let whole = us / 1000u64
+    let frac = us % 1000u64
+    if frac < 10u64 {
+        "$whole.00$frac"
+    } else if frac < 100u64 {
+        "$whole.0$frac"
+    } else {
+        "$whole.$frac"
+    }
+}
+
+/// Runs the native OTLP/HTTP load generator against `127.0.0.1:<opts.port>`.
+pub fn run_bench_cli(opts: BenchOptions) -> u8 needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let json_body = build_bench_json_metrics()
+    let json_gz = std.compress.gzip.compress(json_body.view_of())
+    let proto_body = build_bench_proto_metrics()
+    let proto_gz = std.compress.gzip.compress(proto_body.view_of())
+
+    let req_json = build_http_post(opts.port, "/v1/metrics", "application/json", false, json_body.view_of())
+    let req_json_gz = build_http_post(opts.port, "/v1/metrics", "application/json", true, json_gz.view_of())
+    let req_proto = build_http_post(opts.port, "/v1/metrics", "application/x-protobuf", false, proto_body.view_of())
+    let req_proto_gz = build_http_post(opts.port, "/v1/metrics", "application/x-protobuf", true, proto_gz.view_of())
+
+    let results: Vec<BenchResult> = [
+        run_bench_case("json", opts.port, req_json.view_of(), opts.requests, opts.workers),
+        run_bench_case("json+gzip", opts.port, req_json_gz.view_of(), opts.requests, opts.workers),
+        run_bench_case("protobuf", opts.port, req_proto.view_of(), opts.requests, opts.workers),
+        run_bench_case("protobuf+gzip", opts.port, req_proto_gz.view_of(), opts.requests, opts.workers),
+    ]
+
+    let out: str = "port=${opts.port} workers=${opts.workers} requests=${opts.requests}\n"
+    for r in results {
+        let p50 = format_us_as_ms(r.p50_us)
+        let p95 = format_us_as_ms(r.p95_us)
+        let p99 = format_us_as_ms(r.p99_us)
+        out.push("${r.name}: ${r.rps} req/s  reqs=${r.reqs}  errors=${r.errors}  elapsed=${r.elapsed_ms}ms  p50=${p50}ms  p95=${p95}ms  p99=${p99}ms\n")
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        0u8
+    } catch {
+        std.sys.IoError { .. } => 1u8,
+    }
+}

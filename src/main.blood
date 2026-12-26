@@ -285,6 +285,10 @@ priv fn run_main() -> u8 needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
+    let args = std.os.args()
+    if parse_bench_args(args.view_of()) is .Some(bench_opts) {
+        return run_bench_cli(bench_opts)
+    }
     let cfg = match load_runtime_config() {
         .Ok(c) => c,
         .Err(msg) => {
