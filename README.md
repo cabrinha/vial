@@ -222,8 +222,16 @@ Reproduce it yourself:
 - [`src/collector.blood`](src/collector.blood) — pure OTLP/HTTP handler, gzip decompression, Protobuf & zero-allocation JSON signal counting, `/stats` JSON, and `/metrics` Prometheus exposition.
 - [`src/batch.blood`](src/batch.blood) — per-shard batch processor (`send_batch_size`, `send_batch_max_size`, `timeout_ms`, `flush_all`).
 - [`src/config.blood`](src/config.blood) — YAML, JSON, and TOML config parsers using first-party `yaml`, `toml`, and `std.json`.
+- [`src/prom.blood`](src/prom.blood) — Prometheus text exposition parser and Snappy-compressed Remote Write 1.0 protobuf encoder.
+- [`src/scrape.blood`](src/scrape.blood) — periodic Prometheus scrape receiver and Remote Write pusher.
 - [`src/bench.blood`](src/bench.blood) — native pure-Blood OTLP/HTTP keep-alive load generator (`vial bench`) using raw `std.sys.Net` TCP sockets with `TCP_NODELAY`.
-- [`src/vial_tests.blood`](src/vial_tests.blood) — zero-network unit tests covering all endpoints, formats, batching, and config parity.
+- [`src/vial_tests.blood`](src/vial_tests.blood) — zero-network unit tests covering all endpoints, formats, batching, Prometheus parsing/encoding, and config parity.
+
+## Documentation
+
+- [Benchmarks](docs/benchmarks.md) — full native `vial bench` methodology, results, reproduction steps, and live k3s numbers
+- [Configuration](docs/configuration.md) — YAML, JSON, and TOML config reference, exporters, `scrape_targets`, and JSON logging
+- [Kubernetes Guide](docs/kubernetes.md) — minimal Deployment manifest, `kube-prometheus-stack` Remote Write, `ServiceMonitor`, and `OTEL_*` client setup
 
 ## Development
 
