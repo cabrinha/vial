@@ -347,3 +347,30 @@ shards = 8
     assert parse_cli_config_path(["--config", "/tmp/otel.yaml"]) == .Some("/tmp/otel.yaml")
     assert parse_cli_config_path(["--config=/tmp/otel.toml"]) == .Some("/tmp/otel.toml")
 }
+
+test "prometheus text parser and snappy remote write encoder" {
+    let sample_text = """
+# HELP http_requests_total Total requests.
+# TYPE http_requests_total counter
+http_requests_total{method="GET",code="200"} 42
+process_cpu_seconds_total 1.5
+"""
+    let samples = parse_prometheus_text(sample_text, "demo", "127.0.0.1:4318", 1700000000000i64)
+    assert samples.len() == 2u64
+    assert samples[0].metric == "http_requests_total"
+    assert samples[0].value == 42.0
+    assert samples[1].metric == "process_cpu_seconds_total"
+    assert samples[1].value == 1.5
+
+    let raw_pb = encode_write_request(samples.view_of())
+    assert raw_pb.len() > 20u64
+
+    let compressed = match encode_write_request_snappy(samples.view_of()) {
+        .Ok(b) => b,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert compressed.len() > 0u64
+}

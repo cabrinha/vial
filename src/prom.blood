@@ -1,0 +1,240 @@
+/// Pure-Blood Prometheus text exposition parser and Remote Write 1.0 protobuf
+/// encoder (`WriteRequest`, Snappy block-compressed via first-party `snappy`).
+namespace vial
+
+/// Key/value label pair on a Prometheus time series.
+@derive(std.Eq, std.Show)
+pub struct PromLabel {
+    pub name: str,
+    pub value: str,
+}
+
+/// Single parsed sample from a Prometheus `/metrics` text scrape.
+pub struct PromSample {
+    pub metric: str,
+    pub labels: Vec<PromLabel>,
+    pub value: f64,
+    pub timestamp_ms: i64,
+}
+
+priv fn push_varint(mut b: std.bytes.Bytes, val: u64) {
+    let v = val
+    while true {
+        let byte = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            b.push_byte(byte)
+            return
+        }
+        b.push_byte(byte | 0x80u8)
+    }
+}
+
+priv fn push_tag(mut b: std.bytes.Bytes, field_num: u64, wire_type: u64) {
+    push_varint(mut b, (field_num << 3u64) | wire_type)
+}
+
+priv fn push_len_bytes(mut b: std.bytes.Bytes, field_num: u64, data: [u8]) {
+    push_tag(mut b, field_num, 2u64)
+    push_varint(mut b, data.len())
+    b.push_bytes(data)
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, field_num: u64, s: str) {
+    push_len_bytes(mut b, field_num, std.bytes.of_str(s).view_of())
+}
+
+priv fn push_f64_le(mut b: std.bytes.Bytes, value: f64) {
+    let bits = value.to_bits()
+    let i: u64 = 0u64
+    while i < 8u64 {
+        b.push_byte(((bits >> (i * 8u64)) & 0xFFu64).to_u8())
+        i += 1u64
+    }
+}
+
+priv fn encode_label(label: PromLabel) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(label.name.len() + label.value.len() + 8u64)
+    push_len_str(mut b, 1u64, label.name)
+    push_len_str(mut b, 2u64, label.value)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_sample(value: f64, timestamp_ms: i64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(24u64)
+    // Sample.value = field 1 (double, wire type 1)
+    push_tag(mut b, 1u64, 1u64)
+    push_f64_le(mut b, value)
+    // Sample.timestamp = field 2 (int64, wire type 0)
+    push_tag(mut b, 2u64, 0u64)
+    push_varint(mut b, timestamp_ms.to_u64())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn encode_timeseries(sample: PromSample) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(128u64)
+    for label in sample.labels {
+        let lb = encode_label(label)
+        push_len_bytes(mut b, 1u64, lb.view_of())
+    }
+    let sb = encode_sample(sample.value, sample.timestamp_ms)
+    push_len_bytes(mut b, 2u64, sb.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes `samples` as a Prometheus Remote Write 1.0 `WriteRequest` protobuf.
+pub fn encode_write_request(samples: [PromSample]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(samples.len() * 96u64)
+    for sample in samples {
+        let ts = encode_timeseries(sample)
+        push_len_bytes(mut b, 1u64, ts.view_of())
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Encodes and Snappy block-compresses `samples` for `POST /api/v1/write`.
+pub fn encode_write_request_snappy(samples: [PromSample]) -> Result<Vec<u8>, str> {
+    let raw = encode_write_request(samples)
+    try {
+        .Ok(snappy.compress(raw.view_of())?)
+    } catch {
+        err => .Err("snappy compress failed: $err"),
+    }
+}
+
+priv fn unescape_label_value(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 92u8 && i + 1u64 < raw.len() {
+            let nxt = raw.byte(i + 1u64)
+            if nxt == 110u8 {
+                out.push("\n")
+            } else if nxt == 34u8 {
+                out.push("\"")
+            } else if nxt == 92u8 {
+                out.push("\\")
+            } else {
+                out.push(raw[i + 1u64..i + 2u64])
+            }
+            i += 2u64
+        } else {
+            out.push(raw[i..i + 1u64])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn parse_label_list(raw: str, mut labels: Vec<PromLabel>) {
+    let i: u64 = 0u64
+    while i < raw.len() {
+        while i < raw.len() && (raw.byte(i) == 32u8 || raw.byte(i) == 44u8 || raw.byte(i) == 9u8) {
+            i += 1u64
+        }
+        let eq_opt: Option<u64> = try { raw.find_from("=", i)? }
+        let .Some(eq) = eq_opt else { return }
+        let key = raw[i..eq].trim()
+        let q1 = eq + 1u64
+        if q1 >= raw.len() || raw.byte(q1) != 34u8 {
+            return
+        }
+        let j = q1 + 1u64
+        while j < raw.len() {
+            let b = raw.byte(j)
+            if b == 92u8 {
+                j += 2u64
+                continue
+            }
+            if b == 34u8 {
+                break
+            }
+            j += 1u64
+        }
+        if j >= raw.len() {
+            return
+        }
+        let val = unescape_label_value(raw[q1 + 1u64..j])
+        if !key.is_empty() && key != "__name__" {
+            labels.push(PromLabel { name: key.clone(), value: move val })
+        }
+        i = j + 1u64
+    }
+}
+
+priv fn has_label(labels: [PromLabel], name: str) -> bool {
+    for l in labels {
+        if l.name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_sample_value(raw: str) -> Option<f64> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || trimmed == "NaN" || trimmed == "+Inf" || trimmed == "-Inf" {
+        return .None
+    }
+    try { std.num.parse_f64(trimmed)? }
+}
+
+priv fn parse_prom_line(line: str, job: str, instance: str, now_ms: i64) -> Option<PromSample> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() || trimmed.starts_with("#") {
+        return .None
+    }
+    let brace_opt: Option<u64> = try { trimmed.find("{")? }
+    let labels: Vec<PromLabel> = []
+    let metric: str = ""
+    let rest: str = ""
+
+    match brace_opt {
+        .Some(open_idx) => {
+            let close_opt: Option<u64> = try { trimmed.find_from("}", open_idx + 1u64)? }
+            let .Some(close_idx) = close_opt else { return .None }
+            metric = trimmed[0..open_idx].trim().clone()
+            parse_label_list(trimmed[open_idx + 1u64..close_idx], mut labels)
+            rest = trimmed[close_idx + 1u64..trimmed.len()].trim().clone()
+        },
+        .None => {
+            let sp_opt: Option<u64> = try { trimmed.find(" ")? }
+            let .Some(sp_idx) = sp_opt else { return .None }
+            metric = trimmed[0..sp_idx].trim().clone()
+            rest = trimmed[sp_idx + 1u64..trimmed.len()].trim().clone()
+        },
+    }
+    if metric.is_empty() || rest.is_empty() {
+        return .None
+    }
+    let val_end_opt: Option<u64> = try { rest.find(" ")? }
+    let val_str = match val_end_opt {
+        .Some(idx) => rest[0..idx].clone(),
+        .None => rest.clone(),
+    }
+    let .Some(value) = parse_sample_value(val_str) else { return .None }
+
+    labels.push(PromLabel { name: "__name__", value: metric.clone() })
+    if !job.is_empty() && !has_label(labels.view_of(), "job") {
+        labels.push(PromLabel { name: "job", value: job.clone() })
+    }
+    if !instance.is_empty() && !has_label(labels.view_of(), "instance") {
+        labels.push(PromLabel { name: "instance", value: instance.clone() })
+    }
+    labels.sort_by { a, b =>
+        if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    }
+    .Some(PromSample { metric, labels: move labels, value, timestamp_ms: now_ms })
+}
+
+/// Parses a Prometheus text exposition payload into typed `PromSample` records.
+pub fn parse_prometheus_text(text: str, job: str, instance: str, now_ms: i64) -> Vec<PromSample> {
+    let samples: Vec<PromSample> = []
+    for line in text.lines() {
+        if parse_prom_line(line, job, instance, now_ms) is .Some(sample) {
+            samples.push(move sample)
+        }
+    }
+    samples
+}

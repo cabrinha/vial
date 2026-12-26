@@ -55,12 +55,22 @@ pub struct PipelineConfig {
 /// Default maximum allowed request body size (16 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 16777216u64
 
+/// Per-target Prometheus scrape definition (`vial.scrape_targets`).
+@derive(std.Eq, std.Show)
+pub struct ScrapeTarget {
+    pub job: str = "",
+    pub url: str = "",
+    pub instance: str = "",
+}
+
 /// Full collector configuration shared across YAML, JSON, and TOML loaders.
 pub struct VialConfig {
     pub host: str = "0.0.0.0",
     pub port: u16 = 4318u16,
     pub shards: u64 = 4u64,
     pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES,
+    pub scrape_interval_ms: u64 = 15_000u64,
+    pub scrape_targets: Vec<ScrapeTarget> = [],
     pub batch: BatchConfig = BatchConfig.default(),
     pub exporters: Vec<ExporterConfig> = [],
     pub traces: PipelineConfig = PipelineConfig {},
@@ -375,6 +385,30 @@ priv fn yaml_load_extensions(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConf
     }
     if yaml_u64_field(doc, ext, "max_body_bytes") is .Some(mx) {
         cfg.max_body_bytes = mx
+    }
+    if yaml_str_field(doc, ext, "scrape_interval") is .Some(iv) {
+        if parse_duration_ms(iv) is .Ok(ms) {
+            cfg.scrape_interval_ms = ms
+        }
+    }
+    if yaml_child(doc, ext, "scrape_targets") is .Some(seq_id) {
+        if doc.kind(seq_id) == .Seq {
+            let cur_opt = doc.first_child(seq_id)
+            while cur_opt is .Some(cur) {
+                let item = doc.resolve(cur) ?? cur
+                let job = yaml_str_field(doc, item, "job") ?? ""
+                let url = yaml_str_field(doc, item, "url") ?? ""
+                let instance = yaml_str_field(doc, item, "instance") ?? ""
+                if !url.is_empty() {
+                    cfg.scrape_targets.push(ScrapeTarget {
+                        job: job.clone(),
+                        url: url.clone(),
+                        instance: instance.clone(),
+                    })
+                }
+                cur_opt = doc.next_child(seq_id, cur)
+            }
+        }
     }
 }
 

@@ -354,6 +354,7 @@ priv fn run_main() -> u8 needs {
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
+    http.Client,
 } {
     let args = std.os.args()
     if parse_bench_args(args.view_of()) is .Some(bench_opts) {
@@ -404,6 +405,9 @@ priv fn run_main() -> u8 needs {
         std.sync.Shared.release_mutex(move sh)
     }
 
+    let rw_endpoint_opt = find_prom_rw_endpoint(cfg.exporters.view_of())
+    let has_scraper = !cfg.scrape_targets.is_empty() && rw_endpoint_opt is .Some(_)
+
     scope {
         let sig_task = fork {
             run_signal_watcher(stop)
@@ -411,11 +415,19 @@ priv fn run_main() -> u8 needs {
         let flush_task = fork {
             run_batch_flusher(flusher_shards.view_of(), cfg.exporters.view_of(), stop, cfg.batch.timeout_ms)
         }
+        let scrape_task = fork {
+            if has_scraper {
+                if rw_endpoint_opt is .Some(rw_ep) {
+                    run_prometheus_scraper(cfg.scrape_targets.view_of(), rw_ep, cfg.scrape_interval_ms, stop)
+                }
+            }
+        }
         let srv_task = fork {
             run_server(listener_fds.view_of(), server_shards.view_of(), stop)
         }
         sig_task.join_ok()
         flush_task.join_ok()
+        scrape_task.join_ok()
         srv_task.join_ok()
     }
     0u8
@@ -441,7 +453,9 @@ pub fn main() -> u8 {
         }
 
         provide { std.tasks.PoolTasks } {
-            run_main()
+            provide { http.Client.Host } {
+                run_main()
+            }
         }
     }
 }

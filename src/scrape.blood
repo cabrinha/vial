@@ -1,0 +1,95 @@
+/// Periodic Prometheus scrape receiver + Remote Write 1.0 Snappy pusher.
+namespace vial
+
+/// Returns the first configured `prometheusremotewrite` endpoint, if any.
+pub fn find_prom_rw_endpoint(exporters: [ExporterConfig]) -> Option<str> {
+    for exp in exporters {
+        if exp.kind == .PrometheusRemoteWrite && !exp.endpoint.is_empty() {
+            return .Some(exp.endpoint.clone())
+        }
+    }
+    .None
+}
+
+priv fn log_scrape_json(level: str, msg: str, targets: u64, samples: u64, status: u16) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let esc = json_escape(msg)
+    std.sys.Stdio.eprintln(
+        "{\"ts\":\"$ts\",\"level\":\"$level\",\"service\":\"vial\",\"component\":\"scraper\",\"msg\":\"$esc\",\"targets\":$targets,\"samples\":$samples,\"status\":$status}",
+    )
+}
+
+priv fn scrape_target(target: ScrapeTarget, now_ms: i64, mut out: Vec<PromSample>) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let resp = try {
+        http.Client.get(target.url)?
+    } catch {
+        err => {
+            log_scrape_json("warn", "scrape failed: ${target.url}: $err", 1u64, 0u64, 0u16)
+            return
+        },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        log_scrape_json("warn", "scrape HTTP ${resp.status}: ${target.url}", 1u64, 0u64, resp.status)
+        return
+    }
+    let text = std.text.from_utf8_lossy(resp.body.view_of())
+    let instance = if target.instance.is_empty() { target.url } else { target.instance }
+    let parsed = parse_prometheus_text(text, target.job, instance, now_ms)
+    parsed.drain_with { move s =>
+        out.push(move s)
+    }
+}
+
+priv fn scrape_and_push_once(targets: [ScrapeTarget], rw_endpoint: str) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let now_ms = std.sys.Clock.wall().ns / 1_000_000i64
+    let all_samples: Vec<PromSample> = []
+    for target in targets {
+        scrape_target(target, now_ms, mut all_samples)
+    }
+    if all_samples.is_empty() {
+        return
+    }
+    let sample_count = all_samples.len()
+    let body = match encode_write_request_snappy(all_samples.view_of()) {
+        .Ok(b) => b,
+        .Err(err) => {
+            log_scrape_json("error", err, targets.len(), sample_count, 0u16)
+            return
+        },
+    }
+    let opts = http.RequestOptions {
+        headers: [
+            ("Content-Type", "application/x-protobuf"),
+            ("Content-Encoding", "snappy"),
+            ("X-Prometheus-Remote-Write-Version", "0.1.0"),
+        ],
+    }
+    let resp = try {
+        http.Client.post(rw_endpoint, .Bytes { data: move body }, opts)?
+    } catch {
+        err => {
+            log_scrape_json("warn", "remote write failed: $rw_endpoint: $err", targets.len(), sample_count, 0u16)
+            return
+        },
+    }
+    let level = if resp.status >= 200u16 && resp.status < 300u16 { "info" } else { "warn" }
+    log_scrape_json(level, "remote write complete", targets.len(), sample_count, resp.status)
+}
+
+/// Runs the periodic Prometheus scrape loop until `stop` becomes true.
+pub fn run_prometheus_scraper(
+    targets: [ScrapeTarget],
+    rw_endpoint: str,
+    interval_ms: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let eff_interval = if interval_ms < 1000u64 { 1000u64 } else { interval_ms }
+    while !stop.load(.Acquire) {
+        scrape_and_push_once(targets, rw_endpoint)
+        let slept: u64 = 0u64
+        while slept < eff_interval && !stop.load(.Acquire) {
+            std.sys.Clock.sleep(std.time.millis(200i64))
+            slept += 200u64
+        }
+    }
+}
