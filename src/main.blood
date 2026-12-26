@@ -453,8 +453,11 @@ pub fn main() -> u8 {
         }
 
         provide { std.tasks.PoolTasks } {
-            provide { http.Client.Host } {
-                run_main()
+            let fetch_cfg = http.ClientFetchConfig.default().with_allow_http(true)
+            provide { http.DnsLookup } {
+                provide { http.ClientFetch(fetch_cfg) } {
+                    run_main()
+                }
             }
         }
     }
