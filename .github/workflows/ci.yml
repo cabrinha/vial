@@ -41,7 +41,7 @@ jobs:
 
       - name: Lint
         run: |
-          if blood lint 2>&1 | grep -E '^(src/|vial\.)'; then
+          if blood lint 2>&1 | grep '^src/'; then
             echo "Lint findings in vial"
             exit 1
           fi

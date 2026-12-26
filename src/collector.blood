@@ -35,6 +35,7 @@ pub struct CollectorResponse {
     pub summary: str,
 }
 
+@derive(Copy)
 priv enum PayloadFormat {
     Protobuf,
     Json,
@@ -48,11 +49,10 @@ priv fn format_label(format: PayloadFormat, is_gzip: bool) -> str {
 }
 
 priv fn parse_content_type(raw: str) -> Option<PayloadFormat> {
-    let base = try {
-        let idx = raw.find(";")?
-        raw[0..idx].trim()
-    } catch {
-        _ => raw.trim(),
+    let idx_opt: Option<u64> = try { raw.find(";")? }
+    let base = match idx_opt {
+        .Some(idx) => raw[0..idx].trim(),
+        .None => raw.trim(),
     }
     if std.text.eq_ignore_ascii_case(base, "application/x-protobuf") {
         .Some(.Protobuf)
@@ -115,16 +115,15 @@ priv fn validate_json_object(payload: [u8]) -> bool {
         return false
     }
     let c = std.json.Cursor.new(payload)
-    let ok = try {
+    let ok_opt: Option<bool> = try {
         let kind = c.kind()?
         if !(kind is .Object) {
             return false
         }
         c.skip_value()?
         true
-    } catch {
-        _ => false,
     }
+    let ok = ok_opt ?? false
     ok && c.at_end()
 }
 
@@ -180,7 +179,7 @@ priv fn ingest_traces(format: PayloadFormat, is_gzip: bool, payload: [u8], mut s
             let req = try {
                 otel.decode_export_trace_request(payload)?
             } catch {
-                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/traces 400 $label invalid protobuf", mut stats),
+                err => return json_error(400u16, "invalid protobuf payload", "POST /v1/traces 400 $label invalid protobuf: $err", mut stats),
             }
             let spans = count_trace_spans(req)
             stats.traces_requests += 1u64
@@ -204,7 +203,7 @@ priv fn ingest_metrics(format: PayloadFormat, is_gzip: bool, payload: [u8], mut 
             let req = try {
                 vitals.decode_export_metrics_request(payload)?
             } catch {
-                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/metrics 400 $label invalid protobuf", mut stats),
+                err => return json_error(400u16, "invalid protobuf payload", "POST /v1/metrics 400 $label invalid protobuf: $err", mut stats),
             }
             let (metrics_count, points_count) = count_metrics_request(req)
             stats.metrics_requests += 1u64
@@ -229,7 +228,7 @@ priv fn ingest_logs(format: PayloadFormat, is_gzip: bool, payload: [u8], mut sta
             let req = try {
                 vitals.decode_export_logs_request(payload)?
             } catch {
-                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/logs 400 $label invalid protobuf", mut stats),
+                err => return json_error(400u16, "invalid protobuf payload", "POST /v1/logs 400 $label invalid protobuf: $err", mut stats),
             }
             let records = count_log_records(req)
             stats.logs_requests += 1u64
@@ -278,7 +277,7 @@ priv fn handle_otlp_post(
         let decoded = try {
             std.compress.gzip.decompress(body, MAX_DECOMPRESSED_BYTES)?
         } catch {
-            _ => return json_error(400u16, "invalid gzip payload", "POST $path 400 invalid gzip", mut stats),
+            err => return json_error(400u16, "invalid gzip payload", "POST $path 400 invalid gzip: $err", mut stats),
         }
         dispatch_signal(path, format, true, decoded.view_of(), mut stats)
     } else {
