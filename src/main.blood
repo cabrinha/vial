@@ -247,30 +247,64 @@ priv fn run_signal_watcher(
     }
 }
 
+priv fn signal_name(signal: SignalKind) -> str {
+    match signal {
+        .Traces => "traces",
+        .Metrics => "metrics",
+        .Logs => "logs",
+    }
+}
+
+priv fn export_batch_events(exporters: [ExporterConfig], events: [FlushEvent]) needs { std.sys.Clock, std.sys.Stdio } {
+    if events.is_empty() {
+        return
+    }
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    for ev in events {
+        let sig = signal_name(ev.signal)
+        for exp in exporters {
+            match exp.kind {
+                .Debug => {
+                    let name = json_escape(exp.name)
+                    std.sys.Stdio.eprintln(
+                        "{\"ts\":\"$ts\",\"level\":\"info\",\"service\":\"vial\",\"exporter\":\"$name\",\"signal\":\"$sig\",\"items\":${ev.items},\"bytes\":${ev.bytes}}",
+                    )
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
 priv fn run_batch_flusher(
     shards: [std.sync.Shared<std.sync.Mutex<ShardState>>],
+    exporters: [ExporterConfig],
     stop: std.sync.Atomic<bool>,
     timeout_ms: u64,
-) needs { std.sys.Clock } {
+) needs { std.sys.Clock, std.sys.Stdio } {
     let sleep_ms = if timeout_ms > 50u64 || timeout_ms == 0u64 { 50u64 } else { timeout_ms }
     while !stop.load(.Acquire) {
         std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
         let now_ms = std.sys.Clock.now() / 1_000_000u64
         for sh in shards {
-            std.sync.Shared.with_mutex(sh, { mut st =>
+            let flushed = std.sync.Shared.with_mutex(sh, { mut st =>
                 st.now_ms = now_ms
-                let _ = st.batch.flush_expired(now_ms)
+                let evs = st.batch.take_expired(now_ms)
                 sync_batch_stats(st.batch, mut st.stats)
+                evs
             })
+            export_batch_events(exporters, flushed.view_of())
         }
     }
     let final_ms = std.sys.Clock.now() / 1_000_000u64
     for sh in shards {
-        std.sync.Shared.with_mutex(sh, { mut st =>
+        let flushed = std.sync.Shared.with_mutex(sh, { mut st =>
             st.now_ms = final_ms
-            let _ = st.batch.flush_all(final_ms)
+            let evs = st.batch.take_all(final_ms)
             sync_batch_stats(st.batch, mut st.stats)
+            evs
         })
+        export_batch_events(exporters, flushed.view_of())
     }
 }
 
@@ -375,7 +409,7 @@ priv fn run_main() -> u8 needs {
             run_signal_watcher(stop)
         }
         let flush_task = fork {
-            run_batch_flusher(flusher_shards.view_of(), stop, cfg.batch.timeout_ms)
+            run_batch_flusher(flusher_shards.view_of(), cfg.exporters.view_of(), stop, cfg.batch.timeout_ms)
         }
         let srv_task = fork {
             run_server(listener_fds.view_of(), server_shards.view_of(), stop)

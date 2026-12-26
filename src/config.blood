@@ -16,6 +16,8 @@ pub enum ExporterKind {
     Nop,
     Debug,
     OtlpHttp,
+    File,
+    PrometheusRemoteWrite,
 }
 
 /// Exporter definition parsed from `exporters.<name>`.
@@ -25,6 +27,7 @@ pub struct ExporterConfig {
     pub kind: ExporterKind = .Nop,
     pub endpoint: str = "",
     pub compression: str = "",
+    pub path: str = "",
 }
 
 /// Batch processor settings matching Go `otel-collector`'s `processors.batch`.
@@ -216,6 +219,10 @@ priv fn classify_exporter(name: str) -> ExporterKind {
         .Debug
     } else if name == "otlphttp" || name.starts_with("otlphttp/") || name == "otlp_http" || name.starts_with("otlp_http/") {
         .OtlpHttp
+    } else if name == "file" || name.starts_with("file/") {
+        .File
+    } else if name == "prometheusremotewrite" || name.starts_with("prometheusremotewrite/") || name == "prw" || name.starts_with("prw/") {
+        .PrometheusRemoteWrite
     } else {
         .Nop
     }
@@ -325,11 +332,13 @@ priv fn yaml_load_exporters(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfi
         if doc.as_str(key_resolved) is .Some(name) {
             let endpoint = yaml_str_field(doc, val_resolved, "endpoint") ?? ""
             let compression = yaml_str_field(doc, val_resolved, "compression") ?? ""
+            let path = yaml_str_field(doc, val_resolved, "path") ?? ""
             cfg.exporters.push(ExporterConfig {
                 name: name.clone(),
                 kind: classify_exporter(name),
                 endpoint: endpoint.clone(),
                 compression: compression.clone(),
+                path: path.clone(),
             })
         }
         key_opt = doc.next_child(exporters, val_id)
@@ -456,11 +465,13 @@ priv fn json_load_exporters(root: std.json.Cursor, mut cfg: VialConfig) {
         let name = std.text.from_utf8_lossy(f.key_raw)
         let endpoint = json_opt_str(f.value, "endpoint") ?? ""
         let compression = json_opt_str(f.value, "compression") ?? ""
+        let path = json_opt_str(f.value, "path") ?? ""
         cfg.exporters.push(ExporterConfig {
             name: name.clone(),
             kind: classify_exporter(name),
             endpoint: endpoint.clone(),
             compression: compression.clone(),
+            path: path.clone(),
         })
     }
 }
@@ -569,11 +580,13 @@ priv fn toml_load_exporters(root: toml.Value, mut cfg: VialConfig) {
         for entry in entries {
             let endpoint = entry.value.get_str("endpoint") ?? ""
             let compression = entry.value.get_str("compression") ?? ""
+            let path = entry.value.get_str("path") ?? ""
             cfg.exporters.push(ExporterConfig {
                 name: entry.key.clone(),
                 kind: classify_exporter(entry.key),
                 endpoint: endpoint.clone(),
                 compression: compression.clone(),
+                path: path.clone(),
             })
         }
     }

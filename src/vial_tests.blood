@@ -221,12 +221,12 @@ test "batch processor flushes by size, timeout, and shutdown" {
     assert bp.bytes_flushed == 250u64
 
     assert bp.enqueue(.Metrics, 1u64, 50u64, 1050u64) is .None
-    assert bp.flush_expired(1150u64) == 0u64
-    assert bp.flush_expired(1250u64) == 1u64
+    assert bp.take_expired(1150u64).len() == 0u64
+    assert bp.take_expired(1250u64).len() == 1u64
     assert bp.batches_flushed == 2u64
 
     assert bp.enqueue(.Logs, 2u64, 80u64, 1300u64) is .None
-    assert bp.flush_all(1310u64) == 1u64
+    assert bp.take_all(1310u64).len() == 1u64
     assert bp.batches_flushed == 3u64
     assert bp.items_flushed == 8u64
 }

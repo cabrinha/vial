@@ -132,35 +132,33 @@ priv fn drain_queue_if_expired(
     .None
 }
 
-/// Flushes any non-empty signal queues whose `timeout_ms` has elapsed.
-/// Returns the number of batches flushed.
-pub fn BatchProcessor.flush_expired(mut bp: BatchProcessor, now_ms: u64) -> u64 {
+/// Collects any non-empty signal queues whose `timeout_ms` has elapsed.
+pub fn BatchProcessor.take_expired(mut bp: BatchProcessor, now_ms: u64) -> Vec<FlushEvent> {
     let timeout_ms = bp.config.timeout_ms
-    let flushed: u64 = 0u64
-    if record_flush(mut bp, drain_queue_if_expired(mut bp.traces, timeout_ms, .Traces, now_ms)) is .Some(_) {
-        flushed += 1u64
+    let events: Vec<FlushEvent> = []
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.traces, timeout_ms, .Traces, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    if record_flush(mut bp, drain_queue_if_expired(mut bp.metrics, timeout_ms, .Metrics, now_ms)) is .Some(_) {
-        flushed += 1u64
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.metrics, timeout_ms, .Metrics, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    if record_flush(mut bp, drain_queue_if_expired(mut bp.logs, timeout_ms, .Logs, now_ms)) is .Some(_) {
-        flushed += 1u64
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.logs, timeout_ms, .Logs, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    flushed
+    events
 }
 
-/// Forces a flush of all non-empty signal queues (used on graceful shutdown).
-/// Returns the number of batches flushed.
-pub fn BatchProcessor.flush_all(mut bp: BatchProcessor, now_ms: u64) -> u64 {
-    let flushed: u64 = 0u64
-    if record_flush(mut bp, drain_queue(mut bp.traces, .Traces, now_ms)) is .Some(_) {
-        flushed += 1u64
+/// Collects all non-empty signal queues (used on graceful shutdown).
+pub fn BatchProcessor.take_all(mut bp: BatchProcessor, now_ms: u64) -> Vec<FlushEvent> {
+    let events: Vec<FlushEvent> = []
+    if record_flush(mut bp, drain_queue(mut bp.traces, .Traces, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    if record_flush(mut bp, drain_queue(mut bp.metrics, .Metrics, now_ms)) is .Some(_) {
-        flushed += 1u64
+    if record_flush(mut bp, drain_queue(mut bp.metrics, .Metrics, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    if record_flush(mut bp, drain_queue(mut bp.logs, .Logs, now_ms)) is .Some(_) {
-        flushed += 1u64
+    if record_flush(mut bp, drain_queue(mut bp.logs, .Logs, now_ms)) is .Some(ev) {
+        events.push(ev)
     }
-    flushed
+    events
 }
