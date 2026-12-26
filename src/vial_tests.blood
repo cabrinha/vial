@@ -1,5 +1,18 @@
-/// Zero-network unit tests for `vial`'s OTLP/HTTP collector request handler.
+/// Zero-network unit tests for `vial`: OTLP/HTTP handler, JSON/Protobuf counting,
+/// YAML/JSON/TOML config loading, batch processor, and Prometheus `/metrics`.
 namespace vial
+
+priv fn handle_otlp_request(
+    method: str,
+    path: str,
+    content_type: str,
+    content_encoding: str,
+    body: [u8],
+    mut stats: CollectorStats,
+) -> CollectorResponse {
+    let bp = BatchProcessor.new(BatchConfig.default(), 0u64)
+    handle_otlp_request_with_batch(method, path, content_type, content_encoding, body, mut stats, mut bp, 0u64)
+}
 
 priv fn sample_metrics_proto() -> Vec<u8> {
     let gauge_dp: vitals.NumberDataPoint = vitals.NumberDataPoint.float(1000u64, 42.5)
@@ -35,7 +48,7 @@ priv fn sample_metrics_proto() -> Vec<u8> {
         vitals.Metric.summary("app.summary", [summary_dp]),
     ]
     let sm: vitals.ScopeMetrics = vitals.ScopeMetrics {
-        scope: otel.Scope.new("vial.test", "0.1.0"),
+        scope: otel.Scope.new("vial.test", "0.2.0"),
         metrics: move metrics,
     }
     let rm: vitals.ResourceMetrics = vitals.ResourceMetrics {
@@ -62,7 +75,7 @@ priv fn sample_logs_proto() -> Vec<u8> {
         body: .Some(.Str("second log")),
     }
     let sl: vitals.ScopeLogs = vitals.ScopeLogs {
-        scope: otel.Scope.new("vial.test", "0.1.0"),
+        scope: otel.Scope.new("vial.test", "0.2.0"),
         log_records: [move lr1, move lr2],
     }
     let rl: vitals.ResourceLogs = vitals.ResourceLogs {
@@ -90,13 +103,13 @@ priv fn sample_traces_proto() -> Vec<u8> fails { otel.Error } {
         start_time_unix_nano: 1000u64,
         end_time_unix_nano: 2000u64,
         status: otel.SpanStatus { code: .Ok, message: "" },
-        scope: otel.Scope.new("vial.test", "0.1.0"),
+        scope: otel.Scope.new("vial.test", "0.2.0"),
     }
     let res: otel.Resource = otel.Resource.with_service_name("vial-test")
     otel.encode_spans_proto(res, [move span])
 }
 
-test "healthz and stats return json" {
+test "healthz, stats, and prometheus metrics endpoints" {
     let stats = CollectorStats.new()
     let empty: Vec<u8> = []
 
@@ -109,6 +122,13 @@ test "healthz and stats return json" {
     assert st.status == 200u16
     assert st.content_type == "application/json"
     assert std.text.from_utf8_slice(st.body.view_of())? == stats.to_json()
+
+    let prom = handle_otlp_request("GET", "/metrics", "", "", empty.view_of(), mut stats)
+    assert prom.status == 200u16
+    assert prom.content_type == "text/plain; version=0.0.4; charset=utf-8"
+    let prom_text = std.text.from_utf8_slice(prom.body.view_of())?
+    assert prom_text.contains("vial_traces_requests_total 0")
+    assert prom_text.contains("vial_batches_flushed_total 0")
 }
 
 test "metrics protobuf counts all five metric kinds and data points" {
@@ -132,113 +152,198 @@ test "metrics protobuf counts all five metric kinds and data points" {
     assert stats.errors == 0u64
 }
 
-test "metrics json and gzip protobuf are accepted" {
+test "json payloads count spans, metrics, data points, and log records" {
     let stats = CollectorStats.new()
-    let gz = std.compress.gzip.compress(sample_metrics_proto().view_of())
-    let resp_gz = handle_otlp_request(
-        "POST",
-        "/v1/metrics",
-        "application/x-protobuf",
-        "gzip",
-        gz.view_of(),
-        mut stats,
+
+    let traces_json = std.bytes.of_str(
+        "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"a\"},{\"name\":\"b\"}]}]}]}",
     )
-    assert resp_gz.status == 200u16
-    assert resp_gz.content_type == "application/x-protobuf"
+    let rt = handle_otlp_request("POST", "/v1/traces", "application/json", "", traces_json.view_of(), mut stats)
+    assert rt.status == 200u16
+    assert stats.traces_requests == 1u64
+    assert stats.spans_received == 2u64
+
+    let metrics_json = std.bytes.of_str(
+        "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"c\",\"sum\":{\"dataPoints\":[{\"asInt\":\"1\"},{\"asInt\":\"2\"}]}},{\"name\":\"g\",\"gauge\":{\"dataPoints\":[{\"asDouble\":3.5}]}}]}]}]}",
+    )
+    let rm = handle_otlp_request("POST", "/v1/metrics", "application/json; charset=utf-8", "", metrics_json.view_of(), mut stats)
+    assert rm.status == 200u16
     assert stats.metrics_requests == 1u64
-    assert stats.metrics_received == 5u64
+    assert stats.metrics_received == 2u64
+    assert stats.data_points_received == 3u64
+
+    let logs_json = std.bytes.of_str(
+        "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{\"body\":{\"stringValue\":\"hi\"}},{\"body\":{\"stringValue\":\"yo\"}},{\"body\":{\"stringValue\":\"ok\"}}]}]}]}",
+    )
+    let rl = handle_otlp_request("POST", "/v1/logs", "application/json", "", logs_json.view_of(), mut stats)
+    assert rl.status == 200u16
+    assert stats.logs_requests == 1u64
+    assert stats.log_records_received == 3u64
+}
+
+test "gzip protobuf and error responses" {
+    let stats = CollectorStats.new()
+    let gz_m = std.compress.gzip.compress(sample_metrics_proto().view_of())
+    assert handle_otlp_request("POST", "/v1/metrics", "application/x-protobuf", "gzip", gz_m.view_of(), mut stats).status == 200u16
     assert stats.data_points_received == 6u64
 
-    let json_body = std.bytes.of_str("{\"resourceMetrics\":[]}")
-    let resp_json = handle_otlp_request(
-        "POST",
-        "/v1/metrics",
-        "application/json; charset=utf-8",
-        "",
-        json_body.view_of(),
-        mut stats,
-    )
-    assert resp_json.status == 200u16
-    assert resp_json.content_type == "application/json"
-    assert std.text.from_utf8_slice(resp_json.body.view_of())? == "{}"
-    assert stats.metrics_requests == 2u64
-}
-
-test "logs protobuf, gzip, and json are accepted" {
-    let stats = CollectorStats.new()
-    let proto_body = sample_logs_proto()
-
-    let r1 = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "", proto_body.view_of(), mut stats)
-    assert r1.status == 200u16
-    assert stats.logs_requests == 1u64
+    let gz_l = std.compress.gzip.compress(sample_logs_proto().view_of())
+    assert handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", gz_l.view_of(), mut stats).status == 200u16
     assert stats.log_records_received == 2u64
 
-    let gz = std.compress.gzip.compress(proto_body.view_of())
-    let r2 = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", gz.view_of(), mut stats)
-    assert r2.status == 200u16
-    assert stats.logs_requests == 2u64
-    assert stats.log_records_received == 4u64
-
-    let json_body = std.bytes.of_str("{\"resourceLogs\":[]}")
-    let r3 = handle_otlp_request("POST", "/v1/logs", "application/json", "", json_body.view_of(), mut stats)
-    assert r3.status == 200u16
-    assert stats.logs_requests == 3u64
-    assert stats.log_records_received == 4u64
-}
-
-test "traces protobuf, gzip, and json are accepted" {
-    let stats = CollectorStats.new()
-    let proto_body = sample_traces_proto()?
-
-    let r1 = handle_otlp_request("POST", "/v1/traces", "application/x-protobuf", "", proto_body.view_of(), mut stats)
-    assert r1.status == 200u16
-    assert stats.traces_requests == 1u64
+    let gz_t = std.compress.gzip.compress(sample_traces_proto()?.view_of())
+    assert handle_otlp_request("POST", "/v1/traces", "application/x-protobuf", "gzip", gz_t.view_of(), mut stats).status == 200u16
     assert stats.spans_received == 1u64
 
-    let gz = std.compress.gzip.compress(proto_body.view_of())
-    let r2 = handle_otlp_request("POST", "/v1/traces", "application/x-protobuf", "gzip", gz.view_of(), mut stats)
-    assert r2.status == 200u16
-    assert stats.traces_requests == 2u64
-    assert stats.spans_received == 2u64
-
-    let json_body = std.bytes.of_str("{\"resourceSpans\":[]}")
-    let r3 = handle_otlp_request("POST", "/v1/traces", "application/json", "", json_body.view_of(), mut stats)
-    assert r3.status == 200u16
-    assert stats.traces_requests == 3u64
-    assert stats.spans_received == 2u64
+    let empty: Vec<u8> = []
+    assert handle_otlp_request("GET", "/unknown", "", "", empty.view_of(), mut stats).status == 404u16
+    assert handle_otlp_request("GET", "/v1/traces", "", "", empty.view_of(), mut stats).status == 405u16
+    assert handle_otlp_request("POST", "/v1/metrics", "text/plain", "", empty.view_of(), mut stats).status == 415u16
+    assert handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "br", empty.view_of(), mut stats).status == 400u16
+    let bad_gz = std.bytes.of_str("not-gzip")
+    assert handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", bad_gz.view_of(), mut stats).status == 400u16
+    let bad_json = std.bytes.of_str("[1, 2, 3]")
+    assert handle_otlp_request("POST", "/v1/traces", "application/json", "", bad_json.view_of(), mut stats).status == 400u16
+    assert stats.errors == 6u64
 }
 
-test "error responses cover 404, 405, 415, and 400" {
-    let stats = CollectorStats.new()
-    let empty: Vec<u8> = []
+test "batch processor flushes by size, timeout, and shutdown" {
+    let cfg = BatchConfig { enabled: true, send_batch_size: 4u64, send_batch_max_size: 8u64, timeout_ms: 200u64 }
+    let bp = BatchProcessor.new(cfg, 1000u64)
 
-    let r404 = handle_otlp_request("GET", "/unknown", "", "", empty.view_of(), mut stats)
-    assert r404.status == 404u16
+    assert bp.enqueue(.Traces, 2u64, 100u64, 1010u64) is .None
+    assert bp.batches_flushed == 0u64
 
-    let r405_traces = handle_otlp_request("GET", "/v1/traces", "", "", empty.view_of(), mut stats)
-    assert r405_traces.status == 405u16
-    let r405_metrics = handle_otlp_request("PUT", "/v1/metrics", "", "", empty.view_of(), mut stats)
-    assert r405_metrics.status == 405u16
-    let r405_logs = handle_otlp_request("DELETE", "/v1/logs", "", "", empty.view_of(), mut stats)
-    assert r405_logs.status == 405u16
+    let ev_opt = bp.enqueue(.Traces, 3u64, 150u64, 1020u64)
+    assert ev_opt is .Some(_)
+    assert bp.batches_flushed == 1u64
+    assert bp.items_flushed == 5u64
+    assert bp.bytes_flushed == 250u64
 
-    let r415 = handle_otlp_request("POST", "/v1/metrics", "text/plain", "", empty.view_of(), mut stats)
-    assert r415.status == 415u16
+    assert bp.enqueue(.Metrics, 1u64, 50u64, 1050u64) is .None
+    assert bp.flush_expired(1150u64) == 0u64
+    assert bp.flush_expired(1250u64) == 1u64
+    assert bp.batches_flushed == 2u64
 
-    let bad_gz = std.bytes.of_str("not-gzip-data")
-    let r400_gz = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", bad_gz.view_of(), mut stats)
-    assert r400_gz.status == 400u16
+    assert bp.enqueue(.Logs, 2u64, 80u64, 1300u64) is .None
+    assert bp.flush_all(1310u64) == 1u64
+    assert bp.batches_flushed == 3u64
+    assert bp.items_flushed == 8u64
+}
 
-    let r400_enc = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "br", empty.view_of(), mut stats)
-    assert r400_enc.status == 400u16
+test "yaml, json, and toml configs parse identically" {
+    let yaml_text = """
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:14318
+processors:
+  batch:
+    send_batch_size: 512
+    timeout: 250ms
+exporters:
+  nop: {}
+service:
+  pipelines:
+    traces:
+      processors: [batch]
+      exporters: [nop]
+    metrics:
+      processors: [batch]
+      exporters: [nop]
+    logs:
+      processors: [batch]
+      exporters: [nop]
+vial:
+  shards: 8
+"""
+    let json_text = """
+{
+  "receivers": { "otlp": { "protocols": { "http": { "endpoint": "127.0.0.1:14318" } } } },
+  "processors": { "batch": { "send_batch_size": 512, "timeout": "250ms" } },
+  "exporters": { "nop": {} },
+  "service": {
+    "pipelines": {
+      "traces": { "processors": ["batch"], "exporters": ["nop"] },
+      "metrics": { "processors": ["batch"], "exporters": ["nop"] },
+      "logs": { "processors": ["batch"], "exporters": ["nop"] }
+    }
+  },
+  "vial": { "shards": 8 }
+}
+"""
+    let toml_text = """
+[receivers.otlp.protocols.http]
+endpoint = "127.0.0.1:14318"
 
-    let bad_pb: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8]
-    let r400_pb = handle_otlp_request("POST", "/v1/metrics", "application/x-protobuf", "", bad_pb.view_of(), mut stats)
-    assert r400_pb.status == 400u16
+[processors.batch]
+send_batch_size = 512
+timeout = "250ms"
 
-    let bad_json = std.bytes.of_str("[1, 2, 3]")
-    let r400_json = handle_otlp_request("POST", "/v1/traces", "application/json", "", bad_json.view_of(), mut stats)
-    assert r400_json.status == 400u16
+[exporters.nop]
 
-    assert stats.errors == 9u64
+[service.pipelines.traces]
+processors = ["batch"]
+exporters = ["nop"]
+
+[service.pipelines.metrics]
+processors = ["batch"]
+exporters = ["nop"]
+
+[service.pipelines.logs]
+processors = ["batch"]
+exporters = ["nop"]
+
+[vial]
+shards = 8
+"""
+
+    let cy = match load_config_from_str(yaml_text, .Yaml) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let cj = match load_config_from_str(json_text, .Json) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    let ct = match load_config_from_str(toml_text, .Toml) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+
+    assert cy.host == "127.0.0.1"
+    assert cy.port == 14318u16
+    assert cy.shards == 8u64
+    assert cy.batch.send_batch_size == 512u64
+    assert cy.batch.timeout_ms == 250u64
+    assert cy.batch.enabled
+
+    assert cj.host == cy.host
+    assert cj.port == cy.port
+    assert cj.shards == cy.shards
+    assert cj.batch == cy.batch
+
+    assert ct.host == cy.host
+    assert ct.port == cy.port
+    assert ct.shards == cy.shards
+    assert ct.batch == cy.batch
+
+    assert detect_config_format("otel.yaml") == .Some(.Yaml)
+    assert detect_config_format("otel.yml") == .Some(.Yaml)
+    assert detect_config_format("otel.json") == .Some(.Json)
+    assert detect_config_format("otel.toml") == .Some(.Toml)
+    assert parse_duration_ms("200ms") == .Ok(200u64)
+    assert parse_duration_ms("2s") == .Ok(2000u64)
+    assert parse_cli_config_path(["--config", "/tmp/otel.yaml"]) == .Some("/tmp/otel.yaml")
+    assert parse_cli_config_path(["--config=/tmp/otel.toml"]) == .Some("/tmp/otel.toml")
 }

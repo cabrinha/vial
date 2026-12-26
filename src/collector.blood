@@ -1,10 +1,11 @@
-/// Pure OTLP/HTTP telemetry collector request handler and ingestion counters.
+/// Pure OTLP/HTTP telemetry collector request handler, JSON/Protobuf payload
+/// counting, batch processor integration, and Prometheus/JSON stats rendering.
 namespace vial
 
 /// Maximum allowed decompressed body size for gzip-encoded OTLP requests (16 MiB).
 pub const MAX_DECOMPRESSED_BYTES: u64 = 16u64 * 1024u64 * 1024u64
 
-/// Cumulative counters tracking accepted OTLP requests, signals, and rejected requests.
+/// Cumulative counters tracking accepted OTLP requests, signals, batches, and errors.
 @derive(std.Eq, std.Show, Copy)
 pub struct CollectorStats {
     pub traces_requests: u64 = 0u64,
@@ -14,6 +15,9 @@ pub struct CollectorStats {
     pub data_points_received: u64 = 0u64,
     pub logs_requests: u64 = 0u64,
     pub log_records_received: u64 = 0u64,
+    pub batches_flushed: u64 = 0u64,
+    pub items_flushed: u64 = 0u64,
+    pub bytes_flushed: u64 = 0u64,
     pub errors: u64 = 0u64,
 }
 
@@ -22,9 +26,62 @@ pub fn CollectorStats.new() -> CollectorStats {
     CollectorStats {}
 }
 
+/// Adds all counters from `other` into `self` (used to aggregate per-shard stats).
+pub fn CollectorStats.merge(mut s: CollectorStats, other: CollectorStats) {
+    s.traces_requests += other.traces_requests
+    s.spans_received += other.spans_received
+    s.metrics_requests += other.metrics_requests
+    s.metrics_received += other.metrics_received
+    s.data_points_received += other.data_points_received
+    s.logs_requests += other.logs_requests
+    s.log_records_received += other.log_records_received
+    s.batches_flushed += other.batches_flushed
+    s.items_flushed += other.items_flushed
+    s.bytes_flushed += other.bytes_flushed
+    s.errors += other.errors
+}
+
 /// Encodes `s` as a JSON object string suitable for `GET /stats`.
 pub fn CollectorStats.to_json(s: CollectorStats) -> str {
-    "{\"traces_requests\":${s.traces_requests},\"spans_received\":${s.spans_received},\"metrics_requests\":${s.metrics_requests},\"metrics_received\":${s.metrics_received},\"data_points_received\":${s.data_points_received},\"logs_requests\":${s.logs_requests},\"log_records_received\":${s.log_records_received},\"errors\":${s.errors}}"
+    "{\"traces_requests\":${s.traces_requests},\"spans_received\":${s.spans_received},\"metrics_requests\":${s.metrics_requests},\"metrics_received\":${s.metrics_received},\"data_points_received\":${s.data_points_received},\"logs_requests\":${s.logs_requests},\"log_records_received\":${s.log_records_received},\"batches_flushed\":${s.batches_flushed},\"items_flushed\":${s.items_flushed},\"bytes_flushed\":${s.bytes_flushed},\"errors\":${s.errors}}"
+}
+
+/// Encodes `s` in Prometheus text exposition format suitable for `GET /metrics`.
+pub fn CollectorStats.to_prometheus(s: CollectorStats) -> str {
+    let out: str = "# HELP vial_traces_requests_total Total accepted OTLP trace HTTP requests.\n"
+    out.push("# TYPE vial_traces_requests_total counter\n")
+    out.push("vial_traces_requests_total ${s.traces_requests}\n")
+    out.push("# HELP vial_spans_received_total Total spans received across OTLP trace payloads.\n")
+    out.push("# TYPE vial_spans_received_total counter\n")
+    out.push("vial_spans_received_total ${s.spans_received}\n")
+    out.push("# HELP vial_metrics_requests_total Total accepted OTLP metrics HTTP requests.\n")
+    out.push("# TYPE vial_metrics_requests_total counter\n")
+    out.push("vial_metrics_requests_total ${s.metrics_requests}\n")
+    out.push("# HELP vial_metrics_received_total Total metrics received across OTLP metrics payloads.\n")
+    out.push("# TYPE vial_metrics_received_total counter\n")
+    out.push("vial_metrics_received_total ${s.metrics_received}\n")
+    out.push("# HELP vial_data_points_received_total Total metric data points received.\n")
+    out.push("# TYPE vial_data_points_received_total counter\n")
+    out.push("vial_data_points_received_total ${s.data_points_received}\n")
+    out.push("# HELP vial_logs_requests_total Total accepted OTLP logs HTTP requests.\n")
+    out.push("# TYPE vial_logs_requests_total counter\n")
+    out.push("vial_logs_requests_total ${s.logs_requests}\n")
+    out.push("# HELP vial_log_records_received_total Total log records received.\n")
+    out.push("# TYPE vial_log_records_received_total counter\n")
+    out.push("vial_log_records_received_total ${s.log_records_received}\n")
+    out.push("# HELP vial_batches_flushed_total Total batches flushed by the batch processor.\n")
+    out.push("# TYPE vial_batches_flushed_total counter\n")
+    out.push("vial_batches_flushed_total ${s.batches_flushed}\n")
+    out.push("# HELP vial_items_flushed_total Total telemetry items flushed by the batch processor.\n")
+    out.push("# TYPE vial_items_flushed_total counter\n")
+    out.push("vial_items_flushed_total ${s.items_flushed}\n")
+    out.push("# HELP vial_bytes_flushed_total Total uncompressed bytes flushed by the batch processor.\n")
+    out.push("# TYPE vial_bytes_flushed_total counter\n")
+    out.push("vial_bytes_flushed_total ${s.bytes_flushed}\n")
+    out.push("# HELP vial_errors_total Total rejected OTLP or admin HTTP requests.\n")
+    out.push("# TYPE vial_errors_total counter\n")
+    out.push("vial_errors_total ${s.errors}\n")
+    out
 }
 
 /// HTTP response produced by `handle_otlp_request`.
@@ -83,6 +140,15 @@ priv fn json_response(status: u16, payload: str, summary: str) -> CollectorRespo
     }
 }
 
+priv fn text_response(status: u16, content_type: str, payload: str) -> CollectorResponse {
+    CollectorResponse {
+        status,
+        content_type: content_type.clone(),
+        body: std.bytes.of_str(payload),
+        summary: "",
+    }
+}
+
 priv fn json_error(status: u16, message: str, summary: str, mut stats: CollectorStats) -> CollectorResponse {
     stats.errors += 1u64
     CollectorResponse {
@@ -110,22 +176,15 @@ priv fn otlp_ok(format: PayloadFormat, summary: str) -> CollectorResponse {
     }
 }
 
-priv fn validate_json_object(payload: [u8]) -> bool {
-    if payload.len() == 0u64 {
-        return false
-    }
-    let c = std.json.Cursor.new(payload)
-    let ok_opt: Option<bool> = try {
-        let kind = c.kind()?
-        if !(kind is .Object) {
-            return false
-        }
-        c.skip_value()?
-        true
-    }
-    let ok = ok_opt ?? false
-    ok && c.at_end()
+priv fn sync_batch_stats(bp: BatchProcessor, mut stats: CollectorStats) {
+    stats.batches_flushed = bp.batches_flushed
+    stats.items_flushed = bp.items_flushed
+    stats.bytes_flushed = bp.bytes_flushed
 }
+
+// ---------------------------------------------------------------------------
+// Protobuf signal counting
+// ---------------------------------------------------------------------------
 
 priv fn count_trace_spans(req: otel.ExportTraceRequest) -> u64 {
     let total: u64 = 0u64
@@ -172,90 +231,244 @@ priv fn count_log_records(req: vitals.ExportLogsRequest) -> u64 {
     total
 }
 
-priv fn ingest_traces(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+// ---------------------------------------------------------------------------
+// Zero-allocation JSON signal counting via std.json.Cursor
+// ---------------------------------------------------------------------------
+
+priv fn json_array_len(c: std.json.Cursor) -> u64 {
+    let kind_opt: Option<std.json.Kind> = try { c.kind()? }
+    let .Some(kind) = kind_opt else { return 0u64 }
+    if !(kind is .Array) {
+        return 0u64
+    }
+    let cur = c
+    let count: u64 = 0u64
+    while true {
+        let next_opt: Option<std.json.Cursor> = cur.next_elem() catch { std.json.Bad { .. } => .None }
+        if next_opt is .Some(_) {
+            count += 1u64
+        } else {
+            break
+        }
+    }
+    count
+}
+
+priv fn json_child_array(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let field_opt: Option<std.json.Cursor> = c.opt_field(key) catch { std.json.Bad { .. } => .None }
+    let .Some(field) = field_opt else { return .None }
+    let kind_opt: Option<std.json.Kind> = try { field.kind()? }
+    let .Some(kind) = kind_opt else { return .None }
+    if kind is .Array { .Some(field) } else { .None }
+}
+
+priv fn validate_root_json_object(payload: [u8]) -> Option<std.json.Cursor> {
+    if payload.len() == 0u64 {
+        return .None
+    }
+    let root = std.json.Cursor.new(payload)
+    let end_check = std.json.Cursor.new(payload)
+    let ok_opt: Option<bool> = try {
+        let kind = end_check.kind()?
+        if !(kind is .Object) {
+            return .None
+        }
+        end_check.skip_value()?
+        true
+    }
+    if !(ok_opt ?? false) || !end_check.at_end() {
+        return .None
+    }
+    .Some(root)
+}
+
+priv fn count_json_nested_items(
+    root: std.json.Cursor,
+    outer_key: str,
+    inner_key: str,
+    leaf_key: str,
+) -> u64 {
+    let .Some(outer) = json_child_array(root, outer_key) else { return 0u64 }
+    let total: u64 = 0u64
+    let outer_cur = outer
+    while true {
+        let r_opt: Option<std.json.Cursor> = outer_cur.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(r_elem) = r_opt else { break }
+        let .Some(inner) = json_child_array(r_elem, inner_key) else { continue }
+        let inner_cur = inner
+        while true {
+            let s_opt: Option<std.json.Cursor> = inner_cur.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(s_elem) = s_opt else { break }
+            if json_child_array(s_elem, leaf_key) is .Some(leaves) {
+                total += json_array_len(leaves)
+            }
+        }
+    }
+    total
+}
+
+priv fn count_json_metric_dps(metric: std.json.Cursor) -> u64 {
+    let kind_names: [str; 5] = ["gauge", "sum", "histogram", "exponentialHistogram", "summary"]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let obj_opt: Option<std.json.Cursor> = metric.opt_field(kind_names[i]) catch { std.json.Bad { .. } => .None }
+        if obj_opt is .Some(obj) {
+            if json_child_array(obj, "dataPoints") is .Some(dps) {
+                return json_array_len(dps)
+            }
+        }
+        i += 1u64
+    }
+    0u64
+}
+
+priv fn count_json_metrics(root: std.json.Cursor) -> (u64, u64) {
+    let .Some(outer) = json_child_array(root, "resourceMetrics") else { return (0u64, 0u64) }
+    let metrics_count: u64 = 0u64
+    let points_count: u64 = 0u64
+    let outer_cur = outer
+    while true {
+        let r_opt: Option<std.json.Cursor> = outer_cur.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(r_elem) = r_opt else { break }
+        let .Some(inner) = json_child_array(r_elem, "scopeMetrics") else { continue }
+        let inner_cur = inner
+        while true {
+            let s_opt: Option<std.json.Cursor> = inner_cur.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(s_elem) = s_opt else { break }
+            let .Some(metrics) = json_child_array(s_elem, "metrics") else { continue }
+            let m_cur = metrics
+            while true {
+                let m_opt: Option<std.json.Cursor> = m_cur.next_elem() catch { std.json.Bad { .. } => .None }
+                let .Some(m_elem) = m_opt else { break }
+                metrics_count += 1u64
+                points_count += count_json_metric_dps(m_elem)
+            }
+        }
+    }
+    (metrics_count, points_count)
+}
+
+// ---------------------------------------------------------------------------
+// Signal ingestion
+// ---------------------------------------------------------------------------
+
+priv fn ingest_traces(
+    format: PayloadFormat,
+    is_gzip: bool,
+    payload: [u8],
+    mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
+) -> CollectorResponse {
     let label = format_label(format, is_gzip)
-    match format {
+    let spans: u64 = match format {
         .Protobuf => {
             let req = try {
                 otel.decode_export_trace_request(payload)?
             } catch {
                 err => return json_error(400u16, "invalid protobuf payload", "POST /v1/traces 400 $label invalid protobuf: $err", mut stats),
             }
-            let spans = count_trace_spans(req)
-            stats.traces_requests += 1u64
-            stats.spans_received += spans
-            otlp_ok(format, "POST /v1/traces 200 $label spans=$spans")
+            count_trace_spans(req)
         },
         .Json => {
-            if !validate_json_object(payload) {
+            let .Some(root) = validate_root_json_object(payload) else {
                 return json_error(400u16, "invalid json payload", "POST /v1/traces 400 $label invalid json", mut stats)
             }
-            stats.traces_requests += 1u64
-            otlp_ok(format, "POST /v1/traces 200 $label bytes=${payload.len()}")
+            let c = count_json_nested_items(root, "resourceSpans", "scopeSpans", "spans")
+            if c > 0u64 { c } else { count_json_nested_items(root, "resourceTraces", "scopeSpans", "spans") }
         },
     }
+    stats.traces_requests += 1u64
+    stats.spans_received += spans
+    let _ = batch.enqueue(.Traces, spans, payload.len(), now_ms)
+    sync_batch_stats(batch, mut stats)
+    otlp_ok(format, "POST /v1/traces 200 $label spans=$spans")
 }
 
-priv fn ingest_metrics(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+priv fn ingest_metrics(
+    format: PayloadFormat,
+    is_gzip: bool,
+    payload: [u8],
+    mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
+) -> CollectorResponse {
     let label = format_label(format, is_gzip)
-    match format {
+    let (metrics_count, points_count): (u64, u64) = match format {
         .Protobuf => {
             let req = try {
                 vitals.decode_export_metrics_request(payload)?
             } catch {
                 err => return json_error(400u16, "invalid protobuf payload", "POST /v1/metrics 400 $label invalid protobuf: $err", mut stats),
             }
-            let (metrics_count, points_count) = count_metrics_request(req)
-            stats.metrics_requests += 1u64
-            stats.metrics_received += metrics_count
-            stats.data_points_received += points_count
-            otlp_ok(format, "POST /v1/metrics 200 $label metrics=$metrics_count data_points=$points_count")
+            count_metrics_request(req)
         },
         .Json => {
-            if !validate_json_object(payload) {
+            let .Some(root) = validate_root_json_object(payload) else {
                 return json_error(400u16, "invalid json payload", "POST /v1/metrics 400 $label invalid json", mut stats)
             }
-            stats.metrics_requests += 1u64
-            otlp_ok(format, "POST /v1/metrics 200 $label bytes=${payload.len()}")
+            count_json_metrics(root)
         },
     }
+    stats.metrics_requests += 1u64
+    stats.metrics_received += metrics_count
+    stats.data_points_received += points_count
+    let _ = batch.enqueue(.Metrics, points_count, payload.len(), now_ms)
+    sync_batch_stats(batch, mut stats)
+    otlp_ok(format, "POST /v1/metrics 200 $label metrics=$metrics_count data_points=$points_count")
 }
 
-priv fn ingest_logs(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+priv fn ingest_logs(
+    format: PayloadFormat,
+    is_gzip: bool,
+    payload: [u8],
+    mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
+) -> CollectorResponse {
     let label = format_label(format, is_gzip)
-    match format {
+    let records: u64 = match format {
         .Protobuf => {
             let req = try {
                 vitals.decode_export_logs_request(payload)?
             } catch {
                 err => return json_error(400u16, "invalid protobuf payload", "POST /v1/logs 400 $label invalid protobuf: $err", mut stats),
             }
-            let records = count_log_records(req)
-            stats.logs_requests += 1u64
-            stats.log_records_received += records
-            otlp_ok(format, "POST /v1/logs 200 $label log_records=$records")
+            count_log_records(req)
         },
         .Json => {
-            if !validate_json_object(payload) {
+            let .Some(root) = validate_root_json_object(payload) else {
                 return json_error(400u16, "invalid json payload", "POST /v1/logs 400 $label invalid json", mut stats)
             }
-            stats.logs_requests += 1u64
-            otlp_ok(format, "POST /v1/logs 200 $label bytes=${payload.len()}")
+            count_json_nested_items(root, "resourceLogs", "scopeLogs", "logRecords")
         },
     }
+    stats.logs_requests += 1u64
+    stats.log_records_received += records
+    let _ = batch.enqueue(.Logs, records, payload.len(), now_ms)
+    sync_batch_stats(batch, mut stats)
+    otlp_ok(format, "POST /v1/logs 200 $label log_records=$records")
 }
 
 priv fn is_otlp_path(path: str) -> bool {
     path == "/v1/traces" || path == "/v1/metrics" || path == "/v1/logs"
 }
 
-priv fn dispatch_signal(path: str, format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+priv fn dispatch_signal(
+    path: str,
+    format: PayloadFormat,
+    is_gzip: bool,
+    payload: [u8],
+    mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
+) -> CollectorResponse {
     if path == "/v1/traces" {
-        ingest_traces(format, is_gzip, payload, mut stats)
+        ingest_traces(format, is_gzip, payload, mut stats, mut batch, now_ms)
     } else if path == "/v1/metrics" {
-        ingest_metrics(format, is_gzip, payload, mut stats)
+        ingest_metrics(format, is_gzip, payload, mut stats, mut batch, now_ms)
     } else {
-        ingest_logs(format, is_gzip, payload, mut stats)
+        ingest_logs(format, is_gzip, payload, mut stats, mut batch, now_ms)
     }
 }
 
@@ -265,6 +478,8 @@ priv fn handle_otlp_post(
     content_encoding: str,
     body: [u8],
     mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
 ) -> CollectorResponse {
     let .Some(format) = parse_content_type(content_type) else {
         return json_error(415u16, "unsupported Content-Type", "POST $path 415 unsupported Content-Type", mut stats)
@@ -279,20 +494,22 @@ priv fn handle_otlp_post(
         } catch {
             err => return json_error(400u16, "invalid gzip payload", "POST $path 400 invalid gzip: $err", mut stats),
         }
-        dispatch_signal(path, format, true, decoded.view_of(), mut stats)
+        dispatch_signal(path, format, true, decoded.view_of(), mut stats, mut batch, now_ms)
     } else {
-        dispatch_signal(path, format, false, body, mut stats)
+        dispatch_signal(path, format, false, body, mut stats, mut batch, now_ms)
     }
 }
 
-/// Handles a single OTLP/HTTP or collector admin request without performing network I/O.
-pub fn handle_otlp_request(
+/// Handles a single OTLP/HTTP or collector admin request with batch processing.
+pub fn handle_otlp_request_with_batch(
     method: str,
     path: str,
     content_type: str,
     content_encoding: str,
     body: [u8],
     mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
 ) -> CollectorResponse {
     if path == "/healthz" {
         if method == "GET" {
@@ -302,15 +519,23 @@ pub fn handle_otlp_request(
     }
     if path == "/stats" {
         if method == "GET" {
+            sync_batch_stats(batch, mut stats)
             return json_response(200u16, stats.to_json(), "")
         }
         return json_error(405u16, "method not allowed", "$method /stats 405 method not allowed", mut stats)
+    }
+    if path == "/metrics" {
+        if method == "GET" {
+            sync_batch_stats(batch, mut stats)
+            return text_response(200u16, "text/plain; version=0.0.4; charset=utf-8", stats.to_prometheus())
+        }
+        return json_error(405u16, "method not allowed", "$method /metrics 405 method not allowed", mut stats)
     }
     if is_otlp_path(path) {
         if method != "POST" {
             return json_error(405u16, "method not allowed", "$method $path 405 method not allowed", mut stats)
         }
-        return handle_otlp_post(path, content_type, content_encoding, body, mut stats)
+        return handle_otlp_post(path, content_type, content_encoding, body, mut stats, mut batch, now_ms)
     }
     json_error(404u16, "not found", "$method $path 404 not found", mut stats)
 }

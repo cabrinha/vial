@@ -1,0 +1,652 @@
+/// Multi-format configuration loader (YAML, JSON, and TOML) matching the
+/// standard OpenTelemetry Collector schema.
+namespace vial
+
+/// Supported collector configuration file formats.
+@derive(std.Eq, std.Show, Copy)
+pub enum ConfigFormat {
+    Yaml,
+    Json,
+    Toml,
+}
+
+/// Supported exporter kinds in collector pipelines.
+@derive(std.Eq, std.Show, Copy)
+pub enum ExporterKind {
+    Nop,
+    Debug,
+    OtlpHttp,
+}
+
+/// Exporter definition parsed from `exporters.<name>`.
+@derive(std.Eq, std.Show)
+pub struct ExporterConfig {
+    pub name: str = "nop",
+    pub kind: ExporterKind = .Nop,
+    pub endpoint: str = "",
+    pub compression: str = "",
+}
+
+/// Batch processor settings matching Go `otel-collector`'s `processors.batch`.
+@derive(std.Eq, std.Show, Copy)
+pub struct BatchConfig {
+    pub enabled: bool = true,
+    pub send_batch_size: u64 = 8192u64,
+    pub send_batch_max_size: u64 = 0u64,
+    pub timeout_ms: u64 = 200u64,
+}
+
+/// Returns default batch processor settings matching `otel-collector`.
+pub fn BatchConfig.default() -> BatchConfig {
+    BatchConfig {}
+}
+
+/// Per-signal pipeline configuration (`traces`, `metrics`, or `logs`).
+@derive(std.Eq, std.Show)
+pub struct PipelineConfig {
+    pub enabled: bool = false,
+    pub processors: Vec<str> = [],
+    pub exporters: Vec<str> = [],
+}
+
+/// Default maximum allowed request body size (16 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: u64 = 16777216u64
+
+/// Full collector configuration shared across YAML, JSON, and TOML loaders.
+pub struct VialConfig {
+    pub host: str = "0.0.0.0",
+    pub port: u16 = 4318u16,
+    pub shards: u64 = 4u64,
+    pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES,
+    pub batch: BatchConfig = BatchConfig.default(),
+    pub exporters: Vec<ExporterConfig> = [],
+    pub traces: PipelineConfig = PipelineConfig {},
+    pub metrics: PipelineConfig = PipelineConfig {},
+    pub logs: PipelineConfig = PipelineConfig {},
+}
+
+/// Returns the default `vial` configuration (OTLP/HTTP on `:4318`, batch + nop).
+pub fn VialConfig.default() -> VialConfig {
+    VialConfig {
+        exporters: [ExporterConfig {}],
+        traces: PipelineConfig { enabled: true, processors: ["batch"], exporters: ["nop"] },
+        metrics: PipelineConfig { enabled: true, processors: ["batch"], exporters: ["nop"] },
+        logs: PipelineConfig { enabled: true, processors: ["batch"], exporters: ["nop"] },
+    }
+}
+
+/// Detects configuration format from a file path extension.
+pub fn detect_config_format(path: str) -> Option<ConfigFormat> {
+    if ends_with_ci(path, ".yaml") || ends_with_ci(path, ".yml") {
+        .Some(.Yaml)
+    } else if ends_with_ci(path, ".json") {
+        .Some(.Json)
+    } else if ends_with_ci(path, ".toml") {
+        .Some(.Toml)
+    } else {
+        .None
+    }
+}
+
+priv fn ends_with_ci(s: str, suffix: str) -> bool {
+    if s.len() < suffix.len() {
+        return false
+    }
+    let start = s.len() - suffix.len()
+    std.text.eq_ignore_ascii_case(s[start..s.len()], suffix)
+}
+
+/// Extracts `--config <path>` or `--config=<path>` from CLI arguments.
+pub fn parse_cli_config_path(args: [str]) -> Option<str> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--config" {
+            if i + 1u64 < args.len() {
+                return .Some(args[i + 1u64].clone())
+            }
+            return .None
+        }
+        if arg.starts_with("--config=") {
+            return .Some(arg[9..arg.len()].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses a duration string like `"200ms"`, `"1s"`, `"2m"`, `"500us"`, or bare ms.
+pub fn parse_duration_ms(raw: str) -> Result<u64, str> {
+    let s = raw.trim()
+    if s.is_empty() {
+        return .Err("empty duration")
+    }
+    if s.ends_with("ms") {
+        return parse_u64_strict(s[0..s.len() - 2u64], "duration ms")
+    }
+    if s.ends_with("us") {
+        let us = parse_u64_strict(s[0..s.len() - 2u64], "duration us")?
+        return .Ok(if us == 0u64 { 0u64 } else { (us + 999u64) / 1000u64 })
+    }
+    if s.ends_with("s") {
+        let secs = parse_u64_strict(s[0..s.len() - 1u64], "duration s")?
+        return .Ok(secs * 1000u64)
+    }
+    if s.ends_with("m") {
+        let mins = parse_u64_strict(s[0..s.len() - 1u64], "duration m")?
+        return .Ok(mins * 60_000u64)
+    }
+    parse_u64_strict(s, "duration ms")
+}
+
+priv fn parse_u64_strict(raw: str, label: str) -> Result<u64, str> {
+    let s = raw.trim()
+    try {
+        .Ok(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .Err("invalid $label '$s': malformed integer"),
+        std.Overflow { .. } => .Err("invalid $label '$s': integer overflow"),
+    }
+}
+
+priv fn parse_port_u16(raw: str) -> Result<u16, str> {
+    let v = parse_u64_strict(raw, "port")?
+    if v == 0u64 || v > 65535u64 {
+        return .Err("port out of range: $v")
+    }
+    .Ok(v.to_u16())
+}
+
+priv fn strip_url_scheme(raw: str) -> str {
+    if raw.starts_with("http://") {
+        raw[7..raw.len()].clone()
+    } else if raw.starts_with("https://") {
+        raw[8..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn apply_endpoint(mut cfg: VialConfig, endpoint: str) -> Result<(), str> {
+    let trimmed = endpoint.trim()
+    if trimmed.is_empty() {
+        return .Ok(())
+    }
+    let no_scheme = strip_url_scheme(trimmed)
+    let slash_opt: Option<u64> = try { no_scheme.find("/")? }
+    let host_port = match slash_opt {
+        .Some(idx) => no_scheme[0..idx].clone(),
+        .None => no_scheme.clone(),
+    }
+    let colon_opt = find_last_colon(host_port)
+    match colon_opt {
+        .Some(idx) => {
+            let h = host_port[0..idx].trim()
+            if !h.is_empty() {
+                cfg.host = h.clone()
+            }
+            let p = host_port[idx + 1u64..host_port.len()].trim()
+            if !p.is_empty() {
+                cfg.port = parse_port_u16(p)?
+            }
+        },
+        .None => {
+            cfg.host = host_port.trim().clone()
+        },
+    }
+    .Ok(())
+}
+
+priv fn find_last_colon(s: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == 58u8 {
+            found = .Some(i)
+        }
+        i += 1u64
+    }
+    found
+}
+
+priv fn classify_exporter(name: str) -> ExporterKind {
+    if name == "nop" || name.starts_with("nop/") {
+        .Nop
+    } else if name == "debug" || name.starts_with("debug/") || name == "logging" || name.starts_with("logging/") {
+        .Debug
+    } else if name == "otlphttp" || name.starts_with("otlphttp/") || name == "otlp_http" || name.starts_with("otlp_http/") {
+        .OtlpHttp
+    } else {
+        .Nop
+    }
+}
+
+priv fn pipeline_uses_batch(p: PipelineConfig) -> bool {
+    for name in p.processors {
+        if name == "batch" || name.starts_with("batch/") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn finalize_config(mut cfg: VialConfig) {
+    if cfg.shards == 0u64 {
+        cfg.shards = 1u64
+    }
+    if cfg.exporters.is_empty() {
+        cfg.exporters.push(ExporterConfig {})
+    }
+    if !cfg.traces.enabled && !cfg.metrics.enabled && !cfg.logs.enabled {
+        cfg.traces.enabled = true
+        cfg.metrics.enabled = true
+        cfg.logs.enabled = true
+    }
+    if cfg.traces.processors.is_empty() && cfg.metrics.processors.is_empty() && cfg.logs.processors.is_empty() {
+        return
+    }
+    cfg.batch.enabled = pipeline_uses_batch(cfg.traces)
+        || pipeline_uses_batch(cfg.metrics)
+        || pipeline_uses_batch(cfg.logs)
+}
+
+// ---------------------------------------------------------------------------
+// YAML loader (Go otel-collector schema)
+// ---------------------------------------------------------------------------
+
+priv fn yaml_str_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<str> {
+    let id = doc.get(map_id, key)?
+    let resolved = doc.resolve(id) ?? id
+    doc.as_str(resolved)
+}
+
+priv fn yaml_u64_field(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<u64> {
+    let raw = yaml_str_field(doc, map_id, key)?
+    try { std.num.parse_u64(raw.trim())? }
+}
+
+priv fn yaml_child(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let id = doc.get(map_id, key)?
+    .Some(doc.resolve(id) ?? id)
+}
+
+priv fn yaml_str_list(doc: yaml.Doc, seq_id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(seq_id) != .Seq {
+        return out
+    }
+    let cur_opt = doc.first_child(seq_id)
+    while cur_opt is .Some(cur) {
+        let resolved = doc.resolve(cur) ?? cur
+        if doc.as_str(resolved) is .Some(s) {
+            out.push(s.clone())
+        }
+        cur_opt = doc.next_child(seq_id, cur)
+    }
+    out
+}
+
+priv fn yaml_load_receivers(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(receivers) = yaml_child(doc, root, "receivers") else { return .Ok(()) }
+    let .Some(otlp) = yaml_child(doc, receivers, "otlp") else { return .Ok(()) }
+    let .Some(protocols) = yaml_child(doc, otlp, "protocols") else { return .Ok(()) }
+    let .Some(http_cfg) = yaml_child(doc, protocols, "http") else { return .Ok(()) }
+    if yaml_str_field(doc, http_cfg, "endpoint") is .Some(ep) {
+        apply_endpoint(mut cfg, ep)?
+    }
+    .Ok(())
+}
+
+priv fn yaml_load_batch(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(processors) = yaml_child(doc, root, "processors") else { return .Ok(()) }
+    let .Some(batch) = yaml_child(doc, processors, "batch") else { return .Ok(()) }
+    if yaml_u64_field(doc, batch, "send_batch_size") is .Some(sz) {
+        cfg.batch.send_batch_size = sz
+    }
+    if yaml_u64_field(doc, batch, "send_batch_max_size") is .Some(mx) {
+        cfg.batch.send_batch_max_size = mx
+    }
+    if yaml_str_field(doc, batch, "timeout") is .Some(t) {
+        cfg.batch.timeout_ms = parse_duration_ms(t)?
+    }
+    .Ok(())
+}
+
+priv fn yaml_load_exporters(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) {
+    let .Some(exporters) = yaml_child(doc, root, "exporters") else { return }
+    if doc.kind(exporters) != .Map {
+        return
+    }
+    let key_opt = doc.first_child(exporters)
+    while key_opt is .Some(key_id) {
+        let .Some(val_id) = doc.next_child(exporters, key_id) else { break }
+        let key_resolved = doc.resolve(key_id) ?? key_id
+        let val_resolved = doc.resolve(val_id) ?? val_id
+        if doc.as_str(key_resolved) is .Some(name) {
+            let endpoint = yaml_str_field(doc, val_resolved, "endpoint") ?? ""
+            let compression = yaml_str_field(doc, val_resolved, "compression") ?? ""
+            cfg.exporters.push(ExporterConfig {
+                name: name.clone(),
+                kind: classify_exporter(name),
+                endpoint: endpoint.clone(),
+                compression: compression.clone(),
+            })
+        }
+        key_opt = doc.next_child(exporters, val_id)
+    }
+}
+
+priv fn yaml_load_pipeline(doc: yaml.Doc, pipelines: yaml.NodeId, name: str) -> PipelineConfig {
+    let .Some(pipe_id) = yaml_child(doc, pipelines, name) else {
+        return PipelineConfig {}
+    }
+    let processors = match yaml_child(doc, pipe_id, "processors") {
+        .Some(id) => yaml_str_list(doc, id),
+        .None => [],
+    }
+    let exporters = match yaml_child(doc, pipe_id, "exporters") {
+        .Some(id) => yaml_str_list(doc, id),
+        .None => [],
+    }
+    PipelineConfig { enabled: true, processors: move processors, exporters: move exporters }
+}
+
+priv fn yaml_load_service(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) {
+    let .Some(service) = yaml_child(doc, root, "service") else { return }
+    let .Some(pipelines) = yaml_child(doc, service, "pipelines") else { return }
+    cfg.traces = yaml_load_pipeline(doc, pipelines, "traces")
+    cfg.metrics = yaml_load_pipeline(doc, pipelines, "metrics")
+    cfg.logs = yaml_load_pipeline(doc, pipelines, "logs")
+}
+
+priv fn yaml_load_extensions(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) {
+    let .Some(ext) = yaml_child(doc, root, "vial") else { return }
+    if yaml_u64_field(doc, ext, "shards") is .Some(sh) {
+        cfg.shards = sh
+    }
+    if yaml_u64_field(doc, ext, "max_body_bytes") is .Some(mx) {
+        cfg.max_body_bytes = mx
+    }
+}
+
+priv fn parse_yaml_config(text: str) -> Result<VialConfig, str> {
+    let doc = try {
+        yaml.parse(text)?
+    } catch {
+        err => return .Err("invalid YAML config: $err"),
+    }
+    let .Some(root) = doc.root_id() else {
+        return .Err("empty YAML config")
+    }
+    if doc.kind(root) != .Map {
+        return .Err("YAML config root must be a mapping")
+    }
+    let cfg = VialConfig {}
+    yaml_load_receivers(doc, root, mut cfg)?
+    yaml_load_batch(doc, root, mut cfg)?
+    yaml_load_exporters(doc, root, mut cfg)
+    yaml_load_service(doc, root, mut cfg)
+    yaml_load_extensions(doc, root, mut cfg)
+    finalize_config(mut cfg)
+    .Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// JSON loader (Go otel-collector schema)
+// ---------------------------------------------------------------------------
+
+priv fn json_opt_field(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    c.opt_field(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    c.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    c.opt_u64(key) catch { std.json.Bad { .. } => .None }
+}
+
+priv fn json_str_array(c: std.json.Cursor) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = c
+    while true {
+        let next_opt: Option<std.json.Cursor> = cur.next_elem() catch { std.json.Bad { .. } => .None }
+        let .Some(elem) = next_opt else { break }
+        let s_opt: Option<str> = try { elem.as_str()? }
+        if s_opt is .Some(s) {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn json_load_receivers(root: std.json.Cursor, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(receivers) = json_opt_field(root, "receivers") else { return .Ok(()) }
+    let .Some(otlp) = json_opt_field(receivers, "otlp") else { return .Ok(()) }
+    let .Some(protocols) = json_opt_field(otlp, "protocols") else { return .Ok(()) }
+    let .Some(http_cfg) = json_opt_field(protocols, "http") else { return .Ok(()) }
+    if json_opt_str(http_cfg, "endpoint") is .Some(ep) {
+        apply_endpoint(mut cfg, ep)?
+    }
+    .Ok(())
+}
+
+priv fn json_load_batch(root: std.json.Cursor, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(processors) = json_opt_field(root, "processors") else { return .Ok(()) }
+    let .Some(batch) = json_opt_field(processors, "batch") else { return .Ok(()) }
+    if json_opt_u64(batch, "send_batch_size") is .Some(sz) {
+        cfg.batch.send_batch_size = sz
+    }
+    if json_opt_u64(batch, "send_batch_max_size") is .Some(mx) {
+        cfg.batch.send_batch_max_size = mx
+    }
+    if json_opt_str(batch, "timeout") is .Some(t) {
+        cfg.batch.timeout_ms = parse_duration_ms(t)?
+    }
+    .Ok(())
+}
+
+priv fn json_load_exporters(root: std.json.Cursor, mut cfg: VialConfig) {
+    let .Some(exporters) = json_opt_field(root, "exporters") else { return }
+    let cur = exporters
+    while true {
+        let field_opt: Option<std.json.Field> = cur.next_field() catch { std.json.Bad { .. } => .None }
+        let .Some(f) = field_opt else { break }
+        let name = std.text.from_utf8_lossy(f.key_raw)
+        let endpoint = json_opt_str(f.value, "endpoint") ?? ""
+        let compression = json_opt_str(f.value, "compression") ?? ""
+        cfg.exporters.push(ExporterConfig {
+            name: name.clone(),
+            kind: classify_exporter(name),
+            endpoint: endpoint.clone(),
+            compression: compression.clone(),
+        })
+    }
+}
+
+priv fn json_load_pipeline(pipelines: std.json.Cursor, name: str) -> PipelineConfig {
+    let .Some(pipe) = json_opt_field(pipelines, name) else {
+        return PipelineConfig {}
+    }
+    let processors = match json_opt_field(pipe, "processors") {
+        .Some(arr) => json_str_array(arr),
+        .None => [],
+    }
+    let exporters = match json_opt_field(pipe, "exporters") {
+        .Some(arr) => json_str_array(arr),
+        .None => [],
+    }
+    PipelineConfig { enabled: true, processors: move processors, exporters: move exporters }
+}
+
+priv fn json_load_service(root: std.json.Cursor, mut cfg: VialConfig) {
+    let .Some(service) = json_opt_field(root, "service") else { return }
+    let .Some(pipelines) = json_opt_field(service, "pipelines") else { return }
+    cfg.traces = json_load_pipeline(pipelines, "traces")
+    cfg.metrics = json_load_pipeline(pipelines, "metrics")
+    cfg.logs = json_load_pipeline(pipelines, "logs")
+}
+
+priv fn json_load_extensions(root: std.json.Cursor, mut cfg: VialConfig) {
+    let .Some(ext) = json_opt_field(root, "vial") else { return }
+    if json_opt_u64(ext, "shards") is .Some(sh) {
+        cfg.shards = sh
+    }
+    if json_opt_u64(ext, "max_body_bytes") is .Some(mx) {
+        cfg.max_body_bytes = mx
+    }
+}
+
+priv fn parse_json_config(text: str) -> Result<VialConfig, str> {
+    let raw = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(raw.view_of())
+    let kind_opt: Option<std.json.Kind> = try { root.kind()? }
+    let .Some(kind) = kind_opt else {
+        return .Err("invalid JSON config")
+    }
+    if !(kind is .Object) {
+        return .Err("JSON config root must be an object")
+    }
+    let cfg = VialConfig {}
+    json_load_receivers(root, mut cfg)?
+    json_load_batch(root, mut cfg)?
+    json_load_exporters(root, mut cfg)
+    json_load_service(root, mut cfg)
+    json_load_extensions(root, mut cfg)
+    finalize_config(mut cfg)
+    .Ok(cfg)
+}
+
+// ---------------------------------------------------------------------------
+// TOML loader (matching sections: [receivers.otlp.protocols.http], ...)
+// ---------------------------------------------------------------------------
+
+priv fn toml_str_list(v: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(items) = v.get_array(key) else { return out }
+    for item in items {
+        if item is .Str { v: s } {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn toml_load_receivers(root: toml.Value, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(receivers) = root.get_table("receivers") else { return .Ok(()) }
+    let .Some(otlp) = receivers.get_table("otlp") else { return .Ok(()) }
+    let .Some(protocols) = otlp.get_table("protocols") else { return .Ok(()) }
+    let .Some(http_cfg) = protocols.get_table("http") else { return .Ok(()) }
+    if http_cfg.get_str("endpoint") is .Some(ep) {
+        apply_endpoint(mut cfg, ep)?
+    }
+    .Ok(())
+}
+
+priv fn toml_load_batch(root: toml.Value, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(processors) = root.get_table("processors") else { return .Ok(()) }
+    let .Some(batch) = processors.get_table("batch") else { return .Ok(()) }
+    if batch.get_int("send_batch_size") is .Some(sz) {
+        if sz >= 0i64 {
+            cfg.batch.send_batch_size = sz.to_u64()
+        }
+    }
+    if batch.get_int("send_batch_max_size") is .Some(mx) {
+        if mx >= 0i64 {
+            cfg.batch.send_batch_max_size = mx.to_u64()
+        }
+    }
+    if batch.get_str("timeout") is .Some(t) {
+        cfg.batch.timeout_ms = parse_duration_ms(t)?
+    }
+    .Ok(())
+}
+
+priv fn toml_load_exporters(root: toml.Value, mut cfg: VialConfig) {
+    let .Some(exporters) = root.get_table("exporters") else { return }
+    if exporters is .Table { entries } {
+        for entry in entries {
+            let endpoint = entry.value.get_str("endpoint") ?? ""
+            let compression = entry.value.get_str("compression") ?? ""
+            cfg.exporters.push(ExporterConfig {
+                name: entry.key.clone(),
+                kind: classify_exporter(entry.key),
+                endpoint: endpoint.clone(),
+                compression: compression.clone(),
+            })
+        }
+    }
+}
+
+priv fn toml_load_pipeline(pipelines: toml.Value, name: str) -> PipelineConfig {
+    let .Some(pipe) = pipelines.get_table(name) else {
+        return PipelineConfig {}
+    }
+    PipelineConfig {
+        enabled: true,
+        processors: toml_str_list(pipe, "processors"),
+        exporters: toml_str_list(pipe, "exporters"),
+    }
+}
+
+priv fn toml_load_service(root: toml.Value, mut cfg: VialConfig) {
+    let .Some(service) = root.get_table("service") else { return }
+    let .Some(pipelines) = service.get_table("pipelines") else { return }
+    cfg.traces = toml_load_pipeline(pipelines, "traces")
+    cfg.metrics = toml_load_pipeline(pipelines, "metrics")
+    cfg.logs = toml_load_pipeline(pipelines, "logs")
+}
+
+priv fn toml_load_extensions(root: toml.Value, mut cfg: VialConfig) {
+    let .Some(ext) = root.get_table("vial") else { return }
+    if ext.get_int("shards") is .Some(sh) {
+        if sh > 0i64 {
+            cfg.shards = sh.to_u64()
+        }
+    }
+    if ext.get_int("max_body_bytes") is .Some(mx) {
+        if mx > 0i64 {
+            cfg.max_body_bytes = mx.to_u64()
+        }
+    }
+}
+
+priv fn parse_toml_config(text: str) -> Result<VialConfig, str> {
+    let root = try {
+        toml.parse(text)?
+    } catch {
+        err => return .Err("invalid TOML config: $err"),
+    }
+    let cfg = VialConfig {}
+    toml_load_receivers(root, mut cfg)?
+    toml_load_batch(root, mut cfg)?
+    toml_load_exporters(root, mut cfg)
+    toml_load_service(root, mut cfg)
+    toml_load_extensions(root, mut cfg)
+    finalize_config(mut cfg)
+    .Ok(cfg)
+}
+
+/// Parses collector configuration from `text` in the specified `format`.
+pub fn load_config_from_str(text: str, format: ConfigFormat) -> Result<VialConfig, str> {
+    match format {
+        .Yaml => parse_yaml_config(text),
+        .Json => parse_json_config(text),
+        .Toml => parse_toml_config(text),
+    }
+}
+
+/// Loads and parses a collector configuration file, detecting format by extension.
+pub fn load_config_file(path: str) -> Result<VialConfig, str> needs { std.sys.Fs } {
+    let .Some(format) = detect_config_format(path) else {
+        return .Err("unsupported config extension (expected .yaml, .yml, .json, or .toml): $path")
+    }
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("failed to read config '$path': I/O error"),
+        std.Malformed { .. } => return .Err("failed to read config '$path': invalid UTF-8"),
+    }
+    load_config_from_str(text, format)
+}

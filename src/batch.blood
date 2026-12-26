@@ -1,0 +1,166 @@
+/// Batch processor matching Go `otel-collector`'s `processors.batch` semantics:
+/// accumulates spans, metrics data points, and log records up to `send_batch_size`
+/// or `timeout_ms` before flushing to configured exporters.
+namespace vial
+
+/// Telemetry signal type routed through the batch processor.
+@derive(std.Eq, std.Show, Copy)
+pub enum SignalKind {
+    Traces,
+    Metrics,
+    Logs,
+}
+
+/// Summary of a flushed batch.
+@derive(std.Eq, std.Show, Copy)
+pub struct FlushEvent {
+    pub signal: SignalKind,
+    pub items: u64,
+    pub bytes: u64,
+}
+
+/// Per-signal batch accumulator.
+@derive(std.Eq, std.Show, Copy)
+pub struct SignalQueue {
+    pub pending_items: u64 = 0u64,
+    pub pending_bytes: u64 = 0u64,
+    pub last_flush_ms: u64 = 0u64,
+}
+
+/// Stateful batch processor shared per server shard (zero cross-shard contention).
+@derive(std.Eq, std.Show, Copy)
+pub struct BatchProcessor {
+    pub config: BatchConfig = BatchConfig.default(),
+    pub traces: SignalQueue = SignalQueue {},
+    pub metrics: SignalQueue = SignalQueue {},
+    pub logs: SignalQueue = SignalQueue {},
+    pub batches_flushed: u64 = 0u64,
+    pub items_flushed: u64 = 0u64,
+    pub bytes_flushed: u64 = 0u64,
+}
+
+/// Creates a new `BatchProcessor` configured with `config` and initialized at `now_ms`.
+pub fn BatchProcessor.new(config: BatchConfig, now_ms: u64) -> BatchProcessor {
+    BatchProcessor {
+        config,
+        traces: SignalQueue { last_flush_ms: now_ms },
+        metrics: SignalQueue { last_flush_ms: now_ms },
+        logs: SignalQueue { last_flush_ms: now_ms },
+    }
+}
+
+priv fn drain_queue(mut q: SignalQueue, signal: SignalKind, now_ms: u64) -> Option<FlushEvent> {
+    if q.pending_items == 0u64 && q.pending_bytes == 0u64 {
+        return .None
+    }
+    let items = q.pending_items
+    let bytes = q.pending_bytes
+    q.pending_items = 0u64
+    q.pending_bytes = 0u64
+    q.last_flush_ms = now_ms
+    .Some(FlushEvent { signal, items, bytes })
+}
+
+priv fn record_flush(mut bp: BatchProcessor, ev_opt: Option<FlushEvent>) -> Option<FlushEvent> {
+    if ev_opt is .Some(ev) {
+        bp.batches_flushed += 1u64
+        bp.items_flushed += ev.items
+        bp.bytes_flushed += ev.bytes
+    }
+    ev_opt
+}
+
+priv fn should_flush_size(cfg: BatchConfig, pending_items: u64) -> bool {
+    if !cfg.enabled {
+        return true
+    }
+    if cfg.send_batch_size > 0u64 && pending_items >= cfg.send_batch_size {
+        return true
+    }
+    cfg.send_batch_max_size > 0u64 && pending_items >= cfg.send_batch_max_size
+}
+
+priv fn enqueue_queue(
+    mut q: SignalQueue,
+    cfg: BatchConfig,
+    signal: SignalKind,
+    items: u64,
+    byte_len: u64,
+    now_ms: u64,
+) -> Option<FlushEvent> {
+    q.pending_items += items
+    q.pending_bytes += byte_len
+    if should_flush_size(cfg, q.pending_items) {
+        return drain_queue(mut q, signal, now_ms)
+    }
+    .None
+}
+
+/// Records `items` and `byte_len` into `signal`'s batch queue.
+/// Returns `Some(FlushEvent)` if the batch size threshold triggered a flush.
+pub fn BatchProcessor.enqueue(
+    mut bp: BatchProcessor,
+    signal: SignalKind,
+    items: u64,
+    byte_len: u64,
+    now_ms: u64,
+) -> Option<FlushEvent> {
+    let cfg = bp.config
+    let ev_opt = match signal {
+        .Traces => enqueue_queue(mut bp.traces, cfg, signal, items, byte_len, now_ms),
+        .Metrics => enqueue_queue(mut bp.metrics, cfg, signal, items, byte_len, now_ms),
+        .Logs => enqueue_queue(mut bp.logs, cfg, signal, items, byte_len, now_ms),
+    }
+    record_flush(mut bp, ev_opt)
+}
+
+priv fn drain_queue_if_expired(
+    mut q: SignalQueue,
+    timeout_ms: u64,
+    signal: SignalKind,
+    now_ms: u64,
+) -> Option<FlushEvent> {
+    if q.pending_items == 0u64 && q.pending_bytes == 0u64 {
+        return .None
+    }
+    if now_ms < q.last_flush_ms {
+        return .None
+    }
+    if now_ms - q.last_flush_ms >= timeout_ms {
+        return drain_queue(mut q, signal, now_ms)
+    }
+    .None
+}
+
+/// Flushes any non-empty signal queues whose `timeout_ms` has elapsed.
+/// Returns the number of batches flushed.
+pub fn BatchProcessor.flush_expired(mut bp: BatchProcessor, now_ms: u64) -> u64 {
+    let timeout_ms = bp.config.timeout_ms
+    let flushed: u64 = 0u64
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.traces, timeout_ms, .Traces, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.metrics, timeout_ms, .Metrics, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    if record_flush(mut bp, drain_queue_if_expired(mut bp.logs, timeout_ms, .Logs, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    flushed
+}
+
+/// Forces a flush of all non-empty signal queues (used on graceful shutdown).
+/// Returns the number of batches flushed.
+pub fn BatchProcessor.flush_all(mut bp: BatchProcessor, now_ms: u64) -> u64 {
+    let flushed: u64 = 0u64
+    if record_flush(mut bp, drain_queue(mut bp.traces, .Traces, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    if record_flush(mut bp, drain_queue(mut bp.metrics, .Metrics, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    if record_flush(mut bp, drain_queue(mut bp.logs, .Logs, now_ms)) is .Some(_) {
+        flushed += 1u64
+    }
+    flushed
+}

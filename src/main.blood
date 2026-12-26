@@ -1,18 +1,53 @@
-/// `vial` OTLP/HTTP collector server entrypoint.
+/// `vial` OTLP/HTTP collector server entrypoint with multi-format config loading
+/// (YAML/JSON/TOML), multi-shard zero-contention ingestion, and batch flushing.
 namespace vial
 
-pub const DEFAULT_PORT: u16 = 4318u16
-
-priv fn load_port() -> Option<u16> needs { std.sys.Env } {
-    let .Some(raw) = std.sys.Env.var("VIAL_PORT") else { return .Some(DEFAULT_PORT) }
+priv fn load_env_port(default_port: u16) -> Option<u16> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("VIAL_PORT") else { return .Some(default_port) }
     let trimmed = raw.trim()
-    if trimmed.is_empty() { return .Some(DEFAULT_PORT) }
+    if trimmed.is_empty() { return .Some(default_port) }
     let parsed_opt: Option<u64> = try { std.num.parse_u64(trimmed)? }
     let .Some(parsed) = parsed_opt else { return .None }
     if parsed == 0u64 || parsed > 65535u64 {
         return .None
     }
     .Some(parsed.to_u16())
+}
+
+priv fn load_env_shards(default_shards: u64) -> Option<u64> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("VIAL_SHARDS") else { return .Some(default_shards) }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(default_shards) }
+    let parsed_opt: Option<u64> = try { std.num.parse_u64(trimmed)? }
+    let .Some(parsed) = parsed_opt else { return .None }
+    if parsed == 0u64 || parsed > 128u64 {
+        return .None
+    }
+    .Some(parsed)
+}
+
+priv fn load_runtime_config() -> Result<VialConfig, str> needs { std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    let cfg_path_opt: Option<str> = match parse_cli_config_path(args.view_of()) {
+        .Some(p) => .Some(p),
+        .None => match std.sys.Env.var("VIAL_CONFIG") {
+            .Some(raw) if !raw.trim().is_empty() => .Some(raw.trim().clone()),
+            _ => .None,
+        },
+    }
+    let cfg = match cfg_path_opt {
+        .Some(path) => load_config_file(path)?,
+        .None => VialConfig.default(),
+    }
+    let .Some(port) = load_env_port(cfg.port) else {
+        return .Err("invalid VIAL_PORT (must be 1..=65535)")
+    }
+    let .Some(shards) = load_env_shards(cfg.shards) else {
+        return .Err("invalid VIAL_SHARDS (must be 1..=128)")
+    }
+    cfg.port = port
+    cfg.shards = shards
+    .Ok(cfg)
 }
 
 priv fn method_str(m: http.Method) -> str {
@@ -48,35 +83,98 @@ priv fn request_body(req: http.WireRequest, rx: [u8]) -> [u8] {
     }
 }
 
+@derive(Copy)
+priv struct ShardState {
+    pub stats: CollectorStats,
+    pub batch: BatchProcessor,
+    pub now_ms: u64,
+}
+
+priv fn aggregate_shard_stats(all_shards: [std.sync.Shared<std.sync.Mutex<ShardState>>]) -> CollectorStats {
+    let total = CollectorStats.new()
+    for sh in all_shards {
+        let part = std.sync.Shared.with_mutex(sh, { mut st =>
+            sync_batch_stats(st.batch, mut st.stats)
+            st.stats
+        })
+        total.merge(part)
+    }
+    total
+}
+
+priv fn write_http_resp(
+    mut tx: std.bytes.Bytes,
+    method: http.Method,
+    date: [u8],
+    close: bool,
+    move resp: CollectorResponse,
+) {
+    let body_mode = if method == .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+    let CollectorResponse { status, content_type: resp_ct, body: resp_body, summary: _ } = move resp
+    let http_resp = http.Response.bytes(status, move resp_body).with_content_type(resp_ct)
+    http.write_response(mut tx, move http_resp, date, close, body_mode)
+}
+
 priv linear struct CollectorHandler {
-    pub stats: std.sync.Shared<std.sync.Mutex<CollectorStats>>,
+    pub local: std.sync.Shared<std.sync.Mutex<ShardState>>,
+    pub all_shards: Vec<std.sync.Shared<std.sync.Mutex<ShardState>>>,
 }
 
 priv fn close_collector_handler(move h: CollectorHandler) {
-    let CollectorHandler { stats } = move h
-    std.sync.Shared.release_mutex(move stats)
+    let CollectorHandler { local, all_shards } = move h
+    std.sync.Shared.release_mutex(move local)
+    all_shards.drain_with { move sh =>
+        std.sync.Shared.release_mutex(move sh)
+    }
+}
+
+priv fn clone_shard_refs(shards: [std.sync.Shared<std.sync.Mutex<ShardState>>]) -> Vec<std.sync.Shared<std.sync.Mutex<ShardState>>> {
+    let out: Vec<std.sync.Shared<std.sync.Mutex<ShardState>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<ShardState>>>()
+    for sh in shards {
+        out.push_linear(sh.share())
+    }
+    out
 }
 
 impl http.Handler for CollectorHandler {
-    fn check_head(mut h: CollectorHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
-        let _ = h
+    fn check_head(mut _h: CollectorHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
         true
     }
 
     fn handle(mut h: CollectorHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
         let method = method_str(req.head.method)
         let path = request_path(req, rx)
+
+        // Aggregate across shards only for admin scrape endpoints.
+        if (path == "/stats" || path == "/metrics") && method == "GET" {
+            let total = aggregate_shard_stats(h.all_shards.view_of())
+            let resp = if path == "/stats" {
+                json_response(200u16, total.to_json(), "")
+            } else {
+                text_response(200u16, "text/plain; version=0.0.4; charset=utf-8", total.to_prometheus())
+            }
+            write_http_resp(mut tx, req.head.method, date, close, move resp)
+            return
+        }
+
         let content_type = http.header_str_opt(req, rx, "Content-Type") ?? ""
         let content_encoding = http.header_str_opt(req, rx, "Content-Encoding") ?? ""
         let body = request_body(req, rx)
 
-        let resp = std.sync.Shared.with_mutex(h.stats, { mut st =>
-            handle_otlp_request(method, path, content_type, content_encoding, body, mut st)
+        let resp = std.sync.Shared.with_mutex(h.local, { mut st =>
+            let now_ms = st.now_ms
+            handle_otlp_request_with_batch(
+                method,
+                path,
+                content_type,
+                content_encoding,
+                body,
+                mut st.stats,
+                mut st.batch,
+                now_ms,
+            )
         })
-        let body_mode = if req.head.method == .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
-        let CollectorResponse { status, content_type: resp_ct, body: resp_body, summary: _ } = move resp
-        let http_resp = http.Response.bytes(status, move resp_body).with_content_type(resp_ct)
-        http.write_response(mut tx, move http_resp, date, close, body_mode)
+        write_http_resp(mut tx, req.head.method, date, close, move resp)
     }
 }
 
@@ -114,9 +212,36 @@ priv fn run_signal_watcher(
     }
 }
 
+priv fn run_batch_flusher(
+    shards: [std.sync.Shared<std.sync.Mutex<ShardState>>],
+    stop: std.sync.Atomic<bool>,
+    timeout_ms: u64,
+) needs { std.sys.Clock } {
+    let sleep_ms = if timeout_ms > 50u64 || timeout_ms == 0u64 { 50u64 } else { timeout_ms }
+    while !stop.load(.Acquire) {
+        std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        for sh in shards {
+            std.sync.Shared.with_mutex(sh, { mut st =>
+                st.now_ms = now_ms
+                let _ = st.batch.flush_expired(now_ms)
+                sync_batch_stats(st.batch, mut st.stats)
+            })
+        }
+    }
+    let final_ms = std.sys.Clock.now() / 1_000_000u64
+    for sh in shards {
+        std.sync.Shared.with_mutex(sh, { mut st =>
+            st.now_ms = final_ms
+            let _ = st.batch.flush_all(final_ms)
+            sync_batch_stats(st.batch, mut st.stats)
+        })
+    }
+}
+
 priv fn run_server(
     listeners: [std.os.BorrowedFd],
-    stats: std.sync.Shared<std.sync.Mutex<CollectorStats>>,
+    shard_states: [std.sync.Shared<std.sync.Mutex<ShardState>>],
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let _ = try {
@@ -124,7 +249,13 @@ priv fn run_server(
             listeners,
             stop,
             100u64,
-            { _shard => CollectorHandler { stats: stats.share() } },
+            { shard_idx =>
+                let idx = if shard_idx < shard_states.len() { shard_idx } else { 0u64 }
+                CollectorHandler {
+                    local: shard_states[idx].share(),
+                    all_shards: clone_shard_refs(shard_states),
+                }
+            },
             { move handler => close_collector_handler(move handler) },
         )?
         true
@@ -136,8 +267,17 @@ priv fn run_server(
     }
 }
 
+priv fn exporter_names(exporters: [ExporterConfig]) -> str {
+    let names: Vec<str> = []
+    for e in exporters {
+        names.push(e.name.clone())
+    }
+    std.text.join(names, ",")
+}
+
 priv fn run_main() -> u8 needs {
     std.sys.Env,
+    std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
@@ -145,36 +285,65 @@ priv fn run_main() -> u8 needs {
     std.sys.Stdio,
     std.tasks.Tasks,
 } {
-    let .Some(port) = load_port() else {
-        std.sys.Stdio.eprintln("vial: invalid VIAL_PORT (must be 1..=65535)")
-        return 1u8
+    let cfg = match load_runtime_config() {
+        .Ok(c) => c,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("vial: $msg")
+            return 1u8
+        }
     }
-    let shards = http.listen_shards(http.ANY_ADDR, port, 1u64) catch {
+    let shards = http.listen_shards(http.ANY_ADDR, cfg.port, cfg.shards) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vial: failed to bind 0.0.0.0:$port")
+            std.sys.Stdio.eprintln("vial: failed to bind ${cfg.host}:${cfg.port} (${cfg.shards} shards)")
             return 1u8
         }
     }
     defer shards.close()
     let bound_port = shards.port()
-    std.sys.Stdio.eprintln("vial: listening on 0.0.0.0:$bound_port")
+    let exp_list = exporter_names(cfg.exporters.view_of())
+    std.sys.Stdio.eprintln(
+        "vial: listening on ${cfg.host}:$bound_port shards=${cfg.shards} batch(enabled=${cfg.batch.enabled},size=${cfg.batch.send_batch_size},timeout=${cfg.batch.timeout_ms}ms) exporters=[$exp_list]",
+    )
 
-    let stats = std.sync.Shared.new_mutex(CollectorStats.new())
-    defer std.sync.Shared.release_mutex(move stats)
+    let start_ms = std.sys.Clock.now() / 1_000_000u64
+
+    let shard_states: Vec<std.sync.Shared<std.sync.Mutex<ShardState>>> = Vec.new_linear<std.sync.Shared<std.sync.Mutex<ShardState>>>()
+    let i: u64 = 0u64
+    while i < cfg.shards {
+        shard_states.push_linear(std.sync.Shared.new_mutex(ShardState {
+            stats: CollectorStats.new(),
+            batch: BatchProcessor.new(cfg.batch, start_ms),
+            now_ms: start_ms,
+        }))
+        i += 1u64
+    }
+    defer shard_states.drain_with { move sh =>
+        std.sync.Shared.release_mutex(move sh)
+    }
 
     let stop = std.sync.Atomic.new(false)
     let listener_fds = shards.borrowed()
-    let stats_for_server = stats.share()
-    defer std.sync.Shared.release_mutex(move stats_for_server)
+    let server_shards = clone_shard_refs(shard_states.view_of())
+    defer server_shards.drain_with { move sh =>
+        std.sync.Shared.release_mutex(move sh)
+    }
+    let flusher_shards = clone_shard_refs(shard_states.view_of())
+    defer flusher_shards.drain_with { move sh =>
+        std.sync.Shared.release_mutex(move sh)
+    }
 
     scope {
         let sig_task = fork {
             run_signal_watcher(stop)
         }
+        let flush_task = fork {
+            run_batch_flusher(flusher_shards.view_of(), stop, cfg.batch.timeout_ms)
+        }
         let srv_task = fork {
-            run_server(listener_fds.view_of(), stats_for_server, stop)
+            run_server(listener_fds.view_of(), server_shards.view_of(), stop)
         }
         sig_task.join_ok()
+        flush_task.join_ok()
         srv_task.join_ok()
     }
     0u8
