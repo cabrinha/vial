@@ -2,7 +2,7 @@
 /// supporting Protobuf and JSON with optional gzip decompression.
 Package {
     name: "vial"
-    version: "0.3.2"
+    version: "0.3.3"
     toolchain: "0.0.23"
     entry: "vial.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]

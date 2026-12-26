@@ -456,7 +456,7 @@ pub fn main() -> u8 {
         }
 
         provide { std.tasks.PoolTasks } {
-            let fetch_cfg = http.ClientFetchConfig.default().with_allow_http(true)
+            let fetch_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
             provide { http.DnsLookup } {
                 provide { http.ClientFetch(fetch_cfg) } {
                     run_main()
