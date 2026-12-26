@@ -178,12 +178,47 @@ impl http.Handler for CollectorHandler {
     }
 }
 
+priv fn json_escape(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b == 34u8 {
+            out.push("\\\"")
+        } else if b == 92u8 {
+            out.push("\\\\")
+        } else if b == 10u8 {
+            out.push("\\n")
+        } else if b == 13u8 {
+            out.push("\\r")
+        } else {
+            out.push(raw[i..i + 1u64])
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn log_json(level: str, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let esc_msg = json_escape(msg)
+    std.sys.Stdio.eprintln("{\"ts\":\"$ts\",\"level\":\"$level\",\"service\":\"vial\",\"msg\":\"$esc_msg\"}")
+}
+
+priv fn log_startup_json(cfg: VialConfig, bound_port: u16, exp_json: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let host = json_escape(cfg.host)
+    std.sys.Stdio.eprintln(
+        "{\"ts\":\"$ts\",\"level\":\"info\",\"service\":\"vial\",\"msg\":\"listening\",\"host\":\"$host\",\"port\":$bound_port,\"shards\":${cfg.shards},\"batch\":{\"enabled\":${cfg.batch.enabled},\"send_batch_size\":${cfg.batch.send_batch_size},\"timeout_ms\":${cfg.batch.timeout_ms}},\"exporters\":[$exp_json]}",
+    )
+}
+
 priv fn run_signal_watcher(
     stop: std.sync.Atomic<bool>,
-) needs { std.sys.Signals, std.sys.Stdio } {
+) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let signals = std.sys.Signals.open([.Term, .Int]) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vial: failed to register signal watcher")
+            log_json("error", "failed to register signal watcher")
             return
         }
     }
@@ -205,7 +240,7 @@ priv fn run_signal_watcher(
                 .Int => "SIGINT",
                 _ => "SIGNAL",
             }
-            std.sys.Stdio.eprintln("vial: received $name, shutting down")
+            log_json("info", "received $name, shutting down")
             stop.store(true, .Release)
             return
         }
@@ -261,16 +296,17 @@ priv fn run_server(
         true
     } catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vial: HTTP server stopped with I/O error")
+            log_json("error", "HTTP server stopped with I/O error")
             false
         }
     }
 }
 
-priv fn exporter_names(exporters: [ExporterConfig]) -> str {
+priv fn exporter_names_json(exporters: [ExporterConfig]) -> str {
     let names: Vec<str> = []
     for e in exporters {
-        names.push(e.name.clone())
+        let esc = json_escape(e.name)
+        names.push("\"$esc\"")
     }
     std.text.join(names, ",")
 }
@@ -292,22 +328,20 @@ priv fn run_main() -> u8 needs {
     let cfg = match load_runtime_config() {
         .Ok(c) => c,
         .Err(msg) => {
-            std.sys.Stdio.eprintln("vial: $msg")
+            log_json("error", msg)
             return 1u8
         }
     }
     let shards = http.listen_shards(http.ANY_ADDR, cfg.port, cfg.shards) catch {
         std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("vial: failed to bind ${cfg.host}:${cfg.port} (${cfg.shards} shards)")
+            log_json("error", "failed to bind ${cfg.host}:${cfg.port} (${cfg.shards} shards)")
             return 1u8
         }
     }
     defer shards.close()
     let bound_port = shards.port()
-    let exp_list = exporter_names(cfg.exporters.view_of())
-    std.sys.Stdio.eprintln(
-        "vial: listening on ${cfg.host}:$bound_port shards=${cfg.shards} batch(enabled=${cfg.batch.enabled},size=${cfg.batch.send_batch_size},timeout=${cfg.batch.timeout_ms}ms) exporters=[$exp_list]",
-    )
+    let exp_json = exporter_names_json(cfg.exporters.view_of())
+    log_startup_json(cfg, bound_port, exp_json)
 
     let start_ms = std.sys.Clock.now() / 1_000_000u64
 
