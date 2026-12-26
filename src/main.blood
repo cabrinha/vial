@@ -1,0 +1,206 @@
+/// `vial` OTLP/HTTP collector server entrypoint.
+namespace vial
+
+pub const DEFAULT_PORT: u16 = 4318u16
+
+priv fn load_port() -> Option<u16> needs { std.sys.Env } {
+    let .Some(raw) = std.sys.Env.var("VIAL_PORT") else { return .Some(DEFAULT_PORT) }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .Some(DEFAULT_PORT) }
+    let parsed_opt: Option<u64> = try { std.num.parse_u64(trimmed)? }
+    let .Some(parsed) = parsed_opt else { return .None }
+    if parsed == 0u64 || parsed > 65535u64 {
+        return .None
+    }
+    .Some(parsed.to_u16())
+}
+
+priv fn method_str(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Head => "HEAD",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Patch => "PATCH",
+        .Options => "OPTIONS",
+        _ => "OTHER",
+    }
+}
+
+priv fn request_path(req: http.WireRequest, rx: [u8]) -> str {
+    let off = req.head.target.off.to_u64()
+    let path_len = req.head.path_len.to_u64()
+    if off + path_len <= rx.len() {
+        std.text.from_utf8_lossy(rx[off..off + path_len])
+    } else {
+        ""
+    }
+}
+
+priv fn request_body(req: http.WireRequest, rx: [u8]) -> [u8] {
+    let off = req.body.off.to_u64()
+    let len = req.body.len.to_u64()
+    if off + len <= rx.len() {
+        rx[off..off + len]
+    } else {
+        rx[0..0]
+    }
+}
+
+priv linear struct CollectorHandler {
+    pub stats: std.sync.Shared<std.sync.Mutex<CollectorStats>>,
+}
+
+priv fn close_collector_handler(move h: CollectorHandler) {
+    let CollectorHandler { stats } = move h
+    std.sync.Shared.release_mutex(move stats)
+}
+
+impl http.Handler for CollectorHandler {
+    fn check_head(mut h: CollectorHandler, _head: http.RequestHead, _rx: [u8], _date: [u8], mut _tx: std.bytes.Bytes) -> bool {
+        let _ = h
+        true
+    }
+
+    fn handle(mut h: CollectorHandler, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let method = method_str(req.head.method)
+        let path = request_path(req, rx)
+        let content_type = http.header_str_opt(req, rx, "Content-Type") ?? ""
+        let content_encoding = http.header_str_opt(req, rx, "Content-Encoding") ?? ""
+        let body = request_body(req, rx)
+
+        let resp = std.sync.Shared.with_mutex(h.stats, { mut st =>
+            handle_otlp_request(method, path, content_type, content_encoding, body, mut st)
+        })
+        let body_mode = if req.head.method == .Head { http.BodyMode.HeadOnly } else { http.BodyMode.Full }
+        let CollectorResponse { status, content_type: resp_ct, body: resp_body, summary: _ } = move resp
+        let http_resp = http.Response.bytes(status, move resp_body).with_content_type(resp_ct)
+        http.write_response(mut tx, move http_resp, date, close, body_mode)
+    }
+}
+
+priv fn run_signal_watcher(
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Signals, std.sys.Stdio } {
+    let signals = std.sys.Signals.open([.Term, .Int]) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vial: failed to register signal watcher")
+            return
+        }
+    }
+    defer {
+        let _ = try {
+            signals.close()?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    while !stop.load(.Acquire) {
+        let got = try { std.sys.Signals.wait(signals, .Some(100_000_000u64))? } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if got is .Some(sig) {
+            let name = match sig {
+                .Term => "SIGTERM",
+                .Int => "SIGINT",
+                _ => "SIGNAL",
+            }
+            std.sys.Stdio.eprintln("vial: received $name, shutting down")
+            stop.store(true, .Release)
+            return
+        }
+    }
+}
+
+priv fn run_server(
+    listeners: [std.os.BorrowedFd],
+    stats: std.sync.Shared<std.sync.Mutex<CollectorStats>>,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let _ = try {
+        http.serve_sharded_until(
+            listeners,
+            stop,
+            100u64,
+            { _shard => CollectorHandler { stats: stats.share() } },
+            { move handler => close_collector_handler(move handler) },
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vial: HTTP server stopped with I/O error")
+            false
+        }
+    }
+}
+
+priv fn run_main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    let .Some(port) = load_port() else {
+        std.sys.Stdio.eprintln("vial: invalid VIAL_PORT (must be 1..=65535)")
+        return 1u8
+    }
+    let shards = http.listen_shards(http.ANY_ADDR, port, 1u64) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vial: failed to bind 0.0.0.0:$port")
+            return 1u8
+        }
+    }
+    defer shards.close()
+    let bound_port = shards.port()
+    std.sys.Stdio.eprintln("vial: listening on 0.0.0.0:$bound_port")
+
+    let stats = std.sync.Shared.new_mutex(CollectorStats.new())
+    defer std.sync.Shared.release_mutex(move stats)
+
+    let stop = std.sync.Atomic.new(false)
+    let listener_fds = shards.borrowed()
+    let stats_for_server = stats.share()
+    defer std.sync.Shared.release_mutex(move stats_for_server)
+
+    scope {
+        let sig_task = fork {
+            run_signal_watcher(stop)
+        }
+        let srv_task = fork {
+            run_server(listener_fds.view_of(), stats_for_server, stop)
+        }
+        sig_task.join_ok()
+        srv_task.join_ok()
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        // Block SIGTERM/SIGINT before spawning PoolTasks workers so every thread
+        // inherits the blocked mask and signalfd handles clean shutdown.
+        let main_signals = std.sys.Signals.open([.Term, .Int]) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("vial: failed to mask process signals")
+                return 1u8
+            }
+        }
+        defer {
+            let _ = try {
+                main_signals.close()?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+
+        provide { std.tasks.PoolTasks } {
+            run_main()
+        }
+    }
+}

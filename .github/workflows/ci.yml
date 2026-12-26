@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+jobs:
+  check:
+    name: Check, lint, bandage & test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify package version matches tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          pkg_ver="$(sed -n 's/.*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
+          if [ "$tag_ver" != "$pkg_ver" ]; then
+            echo "Tag version ($tag_ver) does not match package.blood version ($pkg_ver)"
+            exit 1
+          fi
+
+      - name: Install Clang & lld
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/dev/tools/install/install.sh \
+            | sh -s -- --version v0.0.23
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch Blood packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Lint
+        run: |
+          if blood lint 2>&1 | grep -E '^(src/|vial\.)'; then
+            echo "Lint findings in vial"
+            exit 1
+          fi
+
+      - name: Test (debug)
+        run: blood test
+
+      - name: Test (release)
+        run: blood test --release
+
+      - name: Cache bandage binary
+        id: bandage-cache
+        uses: actions/cache@v4
+        with:
+          path: /tmp/bandage-bin
+          key: bandage-blood-0.0.23-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Build bandage
+        if: steps.bandage-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/anveld-dev/bandage.git /tmp/bandage-src
+          cd /tmp/bandage-src
+          blood pkg fetch
+          blood build --release -o /tmp/bandage-bin
+
+      - name: Run bandage
+        run: |
+          /tmp/bandage-bin
+          /tmp/bandage-bin complexity
+
+  release:
+    name: GitHub Release
+    needs: [check]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true

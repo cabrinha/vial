@@ -1,0 +1,244 @@
+/// Zero-network unit tests for `vial`'s OTLP/HTTP collector request handler.
+namespace vial
+
+priv fn sample_metrics_proto() -> Vec<u8> {
+    let gauge_dp: vitals.NumberDataPoint = vitals.NumberDataPoint.float(1000u64, 42.5)
+    let sum_dp1: vitals.NumberDataPoint = vitals.NumberDataPoint.int(1000u64, 7i64)
+    let sum_dp2: vitals.NumberDataPoint = vitals.NumberDataPoint.int(2000u64, 12i64)
+    let hist_dp: vitals.HistogramDataPoint = vitals.HistogramDataPoint {
+        time_unix_nano: 1000u64,
+        count: 3u64,
+        sum: .Some(15.0),
+        bucket_counts: [1u64, 2u64],
+        explicit_bounds: [5.0],
+    }
+    let exp_dp: vitals.ExponentialHistogramDataPoint = vitals.ExponentialHistogramDataPoint {
+        time_unix_nano: 1000u64,
+        count: 4u64,
+        sum: .Some(9.0),
+        scale: 1i32,
+        zero_count: 1u64,
+        positive: .Some(vitals.ExponentialBuckets { offset: 0i32, bucket_counts: [2u64, 1u64] }),
+    }
+    let summary_dp: vitals.SummaryDataPoint = vitals.SummaryDataPoint {
+        time_unix_nano: 1000u64,
+        count: 5u64,
+        sum: 25.0,
+        quantile_values: [vitals.ValueAtQuantile { quantile: 0.5, value: 4.0 }],
+    }
+
+    let metrics: Vec<vitals.Metric> = [
+        vitals.Metric.gauge("app.cpu", [gauge_dp]),
+        vitals.Metric.sum("app.requests", [sum_dp1, sum_dp2]),
+        vitals.Metric.histogram("app.latency", [hist_dp]),
+        vitals.Metric.exponential_histogram("app.exp_latency", [exp_dp]),
+        vitals.Metric.summary("app.summary", [summary_dp]),
+    ]
+    let sm: vitals.ScopeMetrics = vitals.ScopeMetrics {
+        scope: otel.Scope.new("vial.test", "0.1.0"),
+        metrics: move metrics,
+    }
+    let rm: vitals.ResourceMetrics = vitals.ResourceMetrics {
+        resource: otel.Resource.with_service_name("vial-test"),
+        scope_metrics: [move sm],
+    }
+    let req: vitals.ExportMetricsRequest = vitals.ExportMetricsRequest {
+        resource_metrics: [move rm],
+    }
+    vitals.encode_export_metrics_request(req)
+}
+
+priv fn sample_logs_proto() -> Vec<u8> {
+    let lr1: vitals.LogRecord = vitals.LogRecord {
+        time_unix_nano: 1000u64,
+        severity_number: .Info,
+        severity_text: "INFO",
+        body: .Some(.Str("hello vial")),
+    }
+    let lr2: vitals.LogRecord = vitals.LogRecord {
+        time_unix_nano: 2000u64,
+        severity_number: .Warn,
+        severity_text: "WARN",
+        body: .Some(.Str("second log")),
+    }
+    let sl: vitals.ScopeLogs = vitals.ScopeLogs {
+        scope: otel.Scope.new("vial.test", "0.1.0"),
+        log_records: [move lr1, move lr2],
+    }
+    let rl: vitals.ResourceLogs = vitals.ResourceLogs {
+        resource: otel.Resource.with_service_name("vial-test"),
+        scope_logs: [move sl],
+    }
+    let req: vitals.ExportLogsRequest = vitals.ExportLogsRequest {
+        resource_logs: [move rl],
+    }
+    vitals.encode_export_logs_request(req)
+}
+
+priv fn sample_traces_proto() -> Vec<u8> fails { otel.Error } {
+    let tid: otel.TraceId = otel.TraceId.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8])?
+    let sid: otel.SpanId = otel.SpanId.from_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    let ctx: otel.SpanContext = otel.SpanContext {
+        trace_id: tid,
+        span_id: sid,
+        trace_flags: otel.TraceFlags { raw: otel.TRACE_FLAG_SAMPLED },
+    }
+    let span: otel.SpanData = otel.SpanData {
+        context: ctx,
+        name: "GET /healthz",
+        kind: .Server,
+        start_time_unix_nano: 1000u64,
+        end_time_unix_nano: 2000u64,
+        status: otel.SpanStatus { code: .Ok, message: "" },
+        scope: otel.Scope.new("vial.test", "0.1.0"),
+    }
+    let res: otel.Resource = otel.Resource.with_service_name("vial-test")
+    otel.encode_spans_proto(res, [move span])
+}
+
+test "healthz and stats return json" {
+    let stats = CollectorStats.new()
+    let empty: Vec<u8> = []
+
+    let health = handle_otlp_request("GET", "/healthz", "", "", empty.view_of(), mut stats)
+    assert health.status == 200u16
+    assert health.content_type == "application/json"
+    assert std.text.from_utf8_slice(health.body.view_of())? == "{\"status\":\"ok\"}"
+
+    let st = handle_otlp_request("GET", "/stats", "", "", empty.view_of(), mut stats)
+    assert st.status == 200u16
+    assert st.content_type == "application/json"
+    assert std.text.from_utf8_slice(st.body.view_of())? == stats.to_json()
+}
+
+test "metrics protobuf counts all five metric kinds and data points" {
+    let stats = CollectorStats.new()
+    let payload = sample_metrics_proto()
+
+    let resp = handle_otlp_request(
+        "POST",
+        "/v1/metrics",
+        "application/x-protobuf",
+        "",
+        payload.view_of(),
+        mut stats,
+    )
+    assert resp.status == 200u16
+    assert resp.content_type == "application/x-protobuf"
+    assert resp.body.len() == 0u64
+    assert stats.metrics_requests == 1u64
+    assert stats.metrics_received == 5u64
+    assert stats.data_points_received == 6u64
+    assert stats.errors == 0u64
+}
+
+test "metrics json and gzip protobuf are accepted" {
+    let stats = CollectorStats.new()
+    let gz = std.compress.gzip.compress(sample_metrics_proto().view_of())
+    let resp_gz = handle_otlp_request(
+        "POST",
+        "/v1/metrics",
+        "application/x-protobuf",
+        "gzip",
+        gz.view_of(),
+        mut stats,
+    )
+    assert resp_gz.status == 200u16
+    assert resp_gz.content_type == "application/x-protobuf"
+    assert stats.metrics_requests == 1u64
+    assert stats.metrics_received == 5u64
+    assert stats.data_points_received == 6u64
+
+    let json_body = std.bytes.of_str("{\"resourceMetrics\":[]}")
+    let resp_json = handle_otlp_request(
+        "POST",
+        "/v1/metrics",
+        "application/json; charset=utf-8",
+        "",
+        json_body.view_of(),
+        mut stats,
+    )
+    assert resp_json.status == 200u16
+    assert resp_json.content_type == "application/json"
+    assert std.text.from_utf8_slice(resp_json.body.view_of())? == "{}"
+    assert stats.metrics_requests == 2u64
+}
+
+test "logs protobuf, gzip, and json are accepted" {
+    let stats = CollectorStats.new()
+    let proto_body = sample_logs_proto()
+
+    let r1 = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "", proto_body.view_of(), mut stats)
+    assert r1.status == 200u16
+    assert stats.logs_requests == 1u64
+    assert stats.log_records_received == 2u64
+
+    let gz = std.compress.gzip.compress(proto_body.view_of())
+    let r2 = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", gz.view_of(), mut stats)
+    assert r2.status == 200u16
+    assert stats.logs_requests == 2u64
+    assert stats.log_records_received == 4u64
+
+    let json_body = std.bytes.of_str("{\"resourceLogs\":[]}")
+    let r3 = handle_otlp_request("POST", "/v1/logs", "application/json", "", json_body.view_of(), mut stats)
+    assert r3.status == 200u16
+    assert stats.logs_requests == 3u64
+    assert stats.log_records_received == 4u64
+}
+
+test "traces protobuf, gzip, and json are accepted" {
+    let stats = CollectorStats.new()
+    let proto_body = sample_traces_proto()?
+
+    let r1 = handle_otlp_request("POST", "/v1/traces", "application/x-protobuf", "", proto_body.view_of(), mut stats)
+    assert r1.status == 200u16
+    assert stats.traces_requests == 1u64
+    assert stats.spans_received == 1u64
+
+    let gz = std.compress.gzip.compress(proto_body.view_of())
+    let r2 = handle_otlp_request("POST", "/v1/traces", "application/x-protobuf", "gzip", gz.view_of(), mut stats)
+    assert r2.status == 200u16
+    assert stats.traces_requests == 2u64
+    assert stats.spans_received == 2u64
+
+    let json_body = std.bytes.of_str("{\"resourceSpans\":[]}")
+    let r3 = handle_otlp_request("POST", "/v1/traces", "application/json", "", json_body.view_of(), mut stats)
+    assert r3.status == 200u16
+    assert stats.traces_requests == 3u64
+    assert stats.spans_received == 2u64
+}
+
+test "error responses cover 404, 405, 415, and 400" {
+    let stats = CollectorStats.new()
+    let empty: Vec<u8> = []
+
+    let r404 = handle_otlp_request("GET", "/unknown", "", "", empty.view_of(), mut stats)
+    assert r404.status == 404u16
+
+    let r405_traces = handle_otlp_request("GET", "/v1/traces", "", "", empty.view_of(), mut stats)
+    assert r405_traces.status == 405u16
+    let r405_metrics = handle_otlp_request("PUT", "/v1/metrics", "", "", empty.view_of(), mut stats)
+    assert r405_metrics.status == 405u16
+    let r405_logs = handle_otlp_request("DELETE", "/v1/logs", "", "", empty.view_of(), mut stats)
+    assert r405_logs.status == 405u16
+
+    let r415 = handle_otlp_request("POST", "/v1/metrics", "text/plain", "", empty.view_of(), mut stats)
+    assert r415.status == 415u16
+
+    let bad_gz = std.bytes.of_str("not-gzip-data")
+    let r400_gz = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "gzip", bad_gz.view_of(), mut stats)
+    assert r400_gz.status == 400u16
+
+    let r400_enc = handle_otlp_request("POST", "/v1/logs", "application/x-protobuf", "br", empty.view_of(), mut stats)
+    assert r400_enc.status == 400u16
+
+    let bad_pb: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8]
+    let r400_pb = handle_otlp_request("POST", "/v1/metrics", "application/x-protobuf", "", bad_pb.view_of(), mut stats)
+    assert r400_pb.status == 400u16
+
+    let bad_json = std.bytes.of_str("[1, 2, 3]")
+    let r400_json = handle_otlp_request("POST", "/v1/traces", "application/json", "", bad_json.view_of(), mut stats)
+    assert r400_json.status == 400u16
+
+    assert stats.errors == 9u64
+}

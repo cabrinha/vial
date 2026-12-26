@@ -1,0 +1,317 @@
+/// Pure OTLP/HTTP telemetry collector request handler and ingestion counters.
+namespace vial
+
+/// Maximum allowed decompressed body size for gzip-encoded OTLP requests (16 MiB).
+pub const MAX_DECOMPRESSED_BYTES: u64 = 16u64 * 1024u64 * 1024u64
+
+/// Cumulative counters tracking accepted OTLP requests, signals, and rejected requests.
+@derive(std.Eq, std.Show, Copy)
+pub struct CollectorStats {
+    pub traces_requests: u64 = 0u64,
+    pub spans_received: u64 = 0u64,
+    pub metrics_requests: u64 = 0u64,
+    pub metrics_received: u64 = 0u64,
+    pub data_points_received: u64 = 0u64,
+    pub logs_requests: u64 = 0u64,
+    pub log_records_received: u64 = 0u64,
+    pub errors: u64 = 0u64,
+}
+
+/// Returns a zero-initialized `CollectorStats`.
+pub fn CollectorStats.new() -> CollectorStats {
+    CollectorStats {}
+}
+
+/// Encodes `s` as a JSON object string suitable for `GET /stats`.
+pub fn CollectorStats.to_json(s: CollectorStats) -> str {
+    "{\"traces_requests\":${s.traces_requests},\"spans_received\":${s.spans_received},\"metrics_requests\":${s.metrics_requests},\"metrics_received\":${s.metrics_received},\"data_points_received\":${s.data_points_received},\"logs_requests\":${s.logs_requests},\"log_records_received\":${s.log_records_received},\"errors\":${s.errors}}"
+}
+
+/// HTTP response produced by `handle_otlp_request`.
+pub struct CollectorResponse {
+    pub status: u16,
+    pub content_type: str,
+    pub body: Vec<u8>,
+    pub summary: str,
+}
+
+priv enum PayloadFormat {
+    Protobuf,
+    Json,
+}
+
+priv fn format_label(format: PayloadFormat, is_gzip: bool) -> str {
+    match format {
+        .Protobuf => if is_gzip { "protobuf+gzip" } else { "protobuf" },
+        .Json => if is_gzip { "json+gzip" } else { "json" },
+    }
+}
+
+priv fn parse_content_type(raw: str) -> Option<PayloadFormat> {
+    let base = try {
+        let idx = raw.find(";")?
+        raw[0..idx].trim()
+    } catch {
+        _ => raw.trim(),
+    }
+    if std.text.eq_ignore_ascii_case(base, "application/x-protobuf") {
+        .Some(.Protobuf)
+    } else if std.text.eq_ignore_ascii_case(base, "application/json") {
+        .Some(.Json)
+    } else {
+        .None
+    }
+}
+
+priv fn is_gzip_encoding(raw: str) -> Result<bool, str> {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() || std.text.eq_ignore_ascii_case(trimmed, "identity") {
+        .Ok(false)
+    } else if std.text.eq_ignore_ascii_case(trimmed, "gzip") {
+        .Ok(true)
+    } else {
+        .Err("unsupported Content-Encoding: $trimmed")
+    }
+}
+
+priv fn json_response(status: u16, payload: str, summary: str) -> CollectorResponse {
+    CollectorResponse {
+        status,
+        content_type: "application/json",
+        body: std.bytes.of_str(payload),
+        summary: summary.clone(),
+    }
+}
+
+priv fn json_error(status: u16, message: str, summary: str, mut stats: CollectorStats) -> CollectorResponse {
+    stats.errors += 1u64
+    CollectorResponse {
+        status,
+        content_type: "application/json",
+        body: std.bytes.of_str("{\"error\":\"$message\"}"),
+        summary: summary.clone(),
+    }
+}
+
+priv fn otlp_ok(format: PayloadFormat, summary: str) -> CollectorResponse {
+    match format {
+        .Protobuf => CollectorResponse {
+            status: 200u16,
+            content_type: "application/x-protobuf",
+            body: [],
+            summary: summary.clone(),
+        },
+        .Json => CollectorResponse {
+            status: 200u16,
+            content_type: "application/json",
+            body: std.bytes.of_str("{}"),
+            summary: summary.clone(),
+        },
+    }
+}
+
+priv fn validate_json_object(payload: [u8]) -> bool {
+    if payload.len() == 0u64 {
+        return false
+    }
+    let c = std.json.Cursor.new(payload)
+    let ok = try {
+        let kind = c.kind()?
+        if !(kind is .Object) {
+            return false
+        }
+        c.skip_value()?
+        true
+    } catch {
+        _ => false,
+    }
+    ok && c.at_end()
+}
+
+priv fn count_trace_spans(req: otel.ExportTraceRequest) -> u64 {
+    let total: u64 = 0u64
+    for rs in req.resource_spans {
+        for ss in rs.scope_spans {
+            total += ss.spans.len()
+        }
+    }
+    total
+}
+
+priv fn count_metric_data_points(data: vitals.MetricData) -> u64 {
+    match data {
+        .Empty => 0u64,
+        .Gauge(g) => g.data_points.len(),
+        .Sum(s) => s.data_points.len(),
+        .Histogram(h) => h.data_points.len(),
+        .ExponentialHistogram(eh) => eh.data_points.len(),
+        .Summary(sm) => sm.data_points.len(),
+    }
+}
+
+priv fn count_metrics_request(req: vitals.ExportMetricsRequest) -> (u64, u64) {
+    let metrics_count: u64 = 0u64
+    let points_count: u64 = 0u64
+    for rm in req.resource_metrics {
+        for sm in rm.scope_metrics {
+            metrics_count += sm.metrics.len()
+            for m in sm.metrics {
+                points_count += count_metric_data_points(m.data)
+            }
+        }
+    }
+    (metrics_count, points_count)
+}
+
+priv fn count_log_records(req: vitals.ExportLogsRequest) -> u64 {
+    let total: u64 = 0u64
+    for rl in req.resource_logs {
+        for sl in rl.scope_logs {
+            total += sl.log_records.len()
+        }
+    }
+    total
+}
+
+priv fn ingest_traces(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+    let label = format_label(format, is_gzip)
+    match format {
+        .Protobuf => {
+            let req = try {
+                otel.decode_export_trace_request(payload)?
+            } catch {
+                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/traces 400 $label invalid protobuf", mut stats),
+            }
+            let spans = count_trace_spans(req)
+            stats.traces_requests += 1u64
+            stats.spans_received += spans
+            otlp_ok(format, "POST /v1/traces 200 $label spans=$spans")
+        },
+        .Json => {
+            if !validate_json_object(payload) {
+                return json_error(400u16, "invalid json payload", "POST /v1/traces 400 $label invalid json", mut stats)
+            }
+            stats.traces_requests += 1u64
+            otlp_ok(format, "POST /v1/traces 200 $label bytes=${payload.len()}")
+        },
+    }
+}
+
+priv fn ingest_metrics(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+    let label = format_label(format, is_gzip)
+    match format {
+        .Protobuf => {
+            let req = try {
+                vitals.decode_export_metrics_request(payload)?
+            } catch {
+                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/metrics 400 $label invalid protobuf", mut stats),
+            }
+            let (metrics_count, points_count) = count_metrics_request(req)
+            stats.metrics_requests += 1u64
+            stats.metrics_received += metrics_count
+            stats.data_points_received += points_count
+            otlp_ok(format, "POST /v1/metrics 200 $label metrics=$metrics_count data_points=$points_count")
+        },
+        .Json => {
+            if !validate_json_object(payload) {
+                return json_error(400u16, "invalid json payload", "POST /v1/metrics 400 $label invalid json", mut stats)
+            }
+            stats.metrics_requests += 1u64
+            otlp_ok(format, "POST /v1/metrics 200 $label bytes=${payload.len()}")
+        },
+    }
+}
+
+priv fn ingest_logs(format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+    let label = format_label(format, is_gzip)
+    match format {
+        .Protobuf => {
+            let req = try {
+                vitals.decode_export_logs_request(payload)?
+            } catch {
+                _ => return json_error(400u16, "invalid protobuf payload", "POST /v1/logs 400 $label invalid protobuf", mut stats),
+            }
+            let records = count_log_records(req)
+            stats.logs_requests += 1u64
+            stats.log_records_received += records
+            otlp_ok(format, "POST /v1/logs 200 $label log_records=$records")
+        },
+        .Json => {
+            if !validate_json_object(payload) {
+                return json_error(400u16, "invalid json payload", "POST /v1/logs 400 $label invalid json", mut stats)
+            }
+            stats.logs_requests += 1u64
+            otlp_ok(format, "POST /v1/logs 200 $label bytes=${payload.len()}")
+        },
+    }
+}
+
+priv fn is_otlp_path(path: str) -> bool {
+    path == "/v1/traces" || path == "/v1/metrics" || path == "/v1/logs"
+}
+
+priv fn dispatch_signal(path: str, format: PayloadFormat, is_gzip: bool, payload: [u8], mut stats: CollectorStats) -> CollectorResponse {
+    if path == "/v1/traces" {
+        ingest_traces(format, is_gzip, payload, mut stats)
+    } else if path == "/v1/metrics" {
+        ingest_metrics(format, is_gzip, payload, mut stats)
+    } else {
+        ingest_logs(format, is_gzip, payload, mut stats)
+    }
+}
+
+priv fn handle_otlp_post(
+    path: str,
+    content_type: str,
+    content_encoding: str,
+    body: [u8],
+    mut stats: CollectorStats,
+) -> CollectorResponse {
+    let .Some(format) = parse_content_type(content_type) else {
+        return json_error(415u16, "unsupported Content-Type", "POST $path 415 unsupported Content-Type", mut stats)
+    }
+    let is_gzip = match is_gzip_encoding(content_encoding) {
+        .Ok(flag) => flag,
+        .Err(msg) => return json_error(400u16, msg, "POST $path 400 $msg", mut stats),
+    }
+    if is_gzip {
+        let decoded = try {
+            std.compress.gzip.decompress(body, MAX_DECOMPRESSED_BYTES)?
+        } catch {
+            _ => return json_error(400u16, "invalid gzip payload", "POST $path 400 invalid gzip", mut stats),
+        }
+        dispatch_signal(path, format, true, decoded.view_of(), mut stats)
+    } else {
+        dispatch_signal(path, format, false, body, mut stats)
+    }
+}
+
+/// Handles a single OTLP/HTTP or collector admin request without performing network I/O.
+pub fn handle_otlp_request(
+    method: str,
+    path: str,
+    content_type: str,
+    content_encoding: str,
+    body: [u8],
+    mut stats: CollectorStats,
+) -> CollectorResponse {
+    if path == "/healthz" {
+        if method == "GET" {
+            return json_response(200u16, "{\"status\":\"ok\"}", "")
+        }
+        return json_error(405u16, "method not allowed", "$method /healthz 405 method not allowed", mut stats)
+    }
+    if path == "/stats" {
+        if method == "GET" {
+            return json_response(200u16, stats.to_json(), "")
+        }
+        return json_error(405u16, "method not allowed", "$method /stats 405 method not allowed", mut stats)
+    }
+    if is_otlp_path(path) {
+        if method != "POST" {
+            return json_error(405u16, "method not allowed", "$method $path 405 method not allowed", mut stats)
+        }
+        return handle_otlp_post(path, content_type, content_encoding, body, mut stats)
+    }
+    json_error(404u16, "not found", "$method $path 404 not found", mut stats)
+}
