@@ -103,28 +103,28 @@ pub fn encode_write_request_snappy(samples: [PromSample]) -> Result<Vec<u8>, str
 }
 
 priv fn unescape_label_value(raw: str) -> str {
-    let out: str = ""
+    let b = std.bytes.Bytes.with_capacity(raw.len())
     let i: u64 = 0u64
     while i < raw.len() {
-        let b = raw.byte(i)
-        if b == 92u8 && i + 1u64 < raw.len() {
+        let ch = raw.byte(i)
+        if ch == 92u8 && i + 1u64 < raw.len() {
             let nxt = raw.byte(i + 1u64)
             if nxt == 110u8 {
-                out.push("\n")
+                b.push_byte(10u8)
             } else if nxt == 34u8 {
-                out.push("\"")
+                b.push_byte(34u8)
             } else if nxt == 92u8 {
-                out.push("\\")
+                b.push_byte(92u8)
             } else {
-                out.push(raw[i + 1u64..i + 2u64])
+                b.push_byte(nxt)
             }
             i += 2u64
         } else {
-            out.push(raw[i..i + 1u64])
+            b.push_byte(ch)
             i += 1u64
         }
     }
-    out
+    std.text.from_utf8_lossy(b.view_of())
 }
 
 priv fn parse_label_list(raw: str, mut labels: Vec<PromLabel>) {

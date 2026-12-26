@@ -182,24 +182,24 @@ impl http.Handler for CollectorHandler {
 }
 
 priv fn json_escape(raw: str) -> str {
-    let out: str = ""
+    let b = std.bytes.Bytes.with_capacity(raw.len() + 8u64)
     let i: u64 = 0u64
     while i < raw.len() {
-        let b = raw.byte(i)
-        if b == 34u8 {
-            out.push("\\\"")
-        } else if b == 92u8 {
-            out.push("\\\\")
-        } else if b == 10u8 {
-            out.push("\\n")
-        } else if b == 13u8 {
-            out.push("\\r")
+        let ch = raw.byte(i)
+        if ch == 34u8 {
+            b.push_str("\\\"")
+        } else if ch == 92u8 {
+            b.push_str("\\\\")
+        } else if ch == 10u8 {
+            b.push_str("\\n")
+        } else if ch == 13u8 {
+            b.push_str("\\r")
         } else {
-            out.push(raw[i..i + 1u64])
+            b.push_byte(ch)
         }
         i += 1u64
     }
-    out
+    std.text.from_utf8_lossy(b.view_of())
 }
 
 priv fn log_json(level: str, msg: str) needs { std.sys.Clock, std.sys.Stdio } {
