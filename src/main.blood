@@ -5,7 +5,10 @@ namespace vial
 priv fn load_env_port(default_port: u16) -> Option<u16> needs { std.sys.Env } {
     let .Some(raw) = std.sys.Env.var("VIAL_PORT") else { return .Some(default_port) }
     let trimmed = raw.trim()
-    if trimmed.is_empty() { return .Some(default_port) }
+    // Kubernetes auto-injects `<SVC>_PORT=tcp://<ip>:<port>` for a Service named `vial`.
+    if trimmed.is_empty() || trimmed.starts_with("tcp://") || trimmed.starts_with("udp://") {
+        return .Some(default_port)
+    }
     let parsed_opt: Option<u64> = try { std.num.parse_u64(trimmed)? }
     let .Some(parsed) = parsed_opt else { return .None }
     if parsed == 0u64 || parsed > 65535u64 {
