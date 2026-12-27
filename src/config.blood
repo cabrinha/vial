@@ -67,6 +67,8 @@ pub struct ScrapeTarget {
 pub struct VialConfig {
     pub host: str = "0.0.0.0",
     pub port: u16 = 4318u16,
+    pub grpc_enabled: bool = false,
+    pub grpc_port: u16 = 4317u16,
     pub shards: u64 = 4u64,
     pub max_body_bytes: u64 = DEFAULT_MAX_BODY_BYTES,
     pub scrape_interval_ms: u64 = 15_000u64,
@@ -180,32 +182,29 @@ priv fn strip_url_scheme(raw: str) -> str {
     }
 }
 
-priv fn apply_endpoint(mut cfg: VialConfig, endpoint: str) -> Result<(), str> {
-    let trimmed = endpoint.trim()
-    if trimmed.is_empty() {
-        return .Ok(())
-    }
-    let no_scheme = strip_url_scheme(trimmed)
+priv fn parse_host_port_parts(endpoint: str) -> (str, str) {
+    let no_scheme = strip_url_scheme(endpoint.trim())
     let slash_opt: Option<u64> = try { no_scheme.find("/")? }
     let host_port = match slash_opt {
         .Some(idx) => no_scheme[0..idx].clone(),
         .None => no_scheme.clone(),
     }
-    let colon_opt = find_last_colon(host_port)
-    match colon_opt {
-        .Some(idx) => {
-            let h = host_port[0..idx].trim()
-            if !h.is_empty() {
-                cfg.host = h.clone()
-            }
-            let p = host_port[idx + 1u64..host_port.len()].trim()
-            if !p.is_empty() {
-                cfg.port = parse_port_u16(p)?
-            }
-        },
-        .None => {
-            cfg.host = host_port.trim().clone()
-        },
+    match find_last_colon(host_port) {
+        .Some(idx) => (host_port[0..idx].trim().clone(), host_port[idx + 1u64..host_port.len()].trim().clone()),
+        .None => (host_port.trim().clone(), ""),
+    }
+}
+
+priv fn apply_endpoint(mut cfg: VialConfig, endpoint: str) -> Result<(), str> {
+    if endpoint.trim().is_empty() {
+        return .Ok(())
+    }
+    let (h, p) = parse_host_port_parts(endpoint)
+    if !h.is_empty() {
+        cfg.host = h
+    }
+    if !p.is_empty() {
+        cfg.port = parse_port_u16(p)?
     }
     .Ok(())
 }
@@ -303,13 +302,31 @@ priv fn yaml_str_list(doc: yaml.Doc, seq_id: yaml.NodeId) -> Vec<str> {
     out
 }
 
+priv fn apply_grpc_endpoint(mut cfg: VialConfig, endpoint: str) -> Result<(), str> {
+    if !endpoint.trim().is_empty() {
+        let (_, p) = parse_host_port_parts(endpoint)
+        if !p.is_empty() {
+            cfg.grpc_port = parse_port_u16(p)?
+        }
+    }
+    cfg.grpc_enabled = true
+    .Ok(())
+}
+
 priv fn yaml_load_receivers(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) -> Result<(), str> {
     let .Some(receivers) = yaml_child(doc, root, "receivers") else { return .Ok(()) }
     let .Some(otlp) = yaml_child(doc, receivers, "otlp") else { return .Ok(()) }
     let .Some(protocols) = yaml_child(doc, otlp, "protocols") else { return .Ok(()) }
-    let .Some(http_cfg) = yaml_child(doc, protocols, "http") else { return .Ok(()) }
-    if yaml_str_field(doc, http_cfg, "endpoint") is .Some(ep) {
-        apply_endpoint(mut cfg, ep)?
+    if yaml_child(doc, protocols, "http") is .Some(http_cfg) {
+        if yaml_str_field(doc, http_cfg, "endpoint") is .Some(ep) {
+            apply_endpoint(mut cfg, ep)?
+        }
+    }
+    if yaml_child(doc, protocols, "grpc") is .Some(grpc_cfg) {
+        cfg.grpc_enabled = true
+        if yaml_str_field(doc, grpc_cfg, "endpoint") is .Some(ep) {
+            apply_grpc_endpoint(mut cfg, ep)?
+        }
     }
     .Ok(())
 }
@@ -468,9 +485,16 @@ priv fn json_load_receivers(root: std.json.Cursor, mut cfg: VialConfig) -> Resul
     let .Some(receivers) = json_opt_field(root, "receivers") else { return .Ok(()) }
     let .Some(otlp) = json_opt_field(receivers, "otlp") else { return .Ok(()) }
     let .Some(protocols) = json_opt_field(otlp, "protocols") else { return .Ok(()) }
-    let .Some(http_cfg) = json_opt_field(protocols, "http") else { return .Ok(()) }
-    if json_opt_str(http_cfg, "endpoint") is .Some(ep) {
-        apply_endpoint(mut cfg, ep)?
+    if json_opt_field(protocols, "http") is .Some(http_cfg) {
+        if json_opt_str(http_cfg, "endpoint") is .Some(ep) {
+            apply_endpoint(mut cfg, ep)?
+        }
+    }
+    if json_opt_field(protocols, "grpc") is .Some(grpc_cfg) {
+        cfg.grpc_enabled = true
+        if json_opt_str(grpc_cfg, "endpoint") is .Some(ep) {
+            apply_grpc_endpoint(mut cfg, ep)?
+        }
     }
     .Ok(())
 }
@@ -582,9 +606,16 @@ priv fn toml_load_receivers(root: toml.Value, mut cfg: VialConfig) -> Result<(),
     let .Some(receivers) = root.get_table("receivers") else { return .Ok(()) }
     let .Some(otlp) = receivers.get_table("otlp") else { return .Ok(()) }
     let .Some(protocols) = otlp.get_table("protocols") else { return .Ok(()) }
-    let .Some(http_cfg) = protocols.get_table("http") else { return .Ok(()) }
-    if http_cfg.get_str("endpoint") is .Some(ep) {
-        apply_endpoint(mut cfg, ep)?
+    if protocols.get_table("http") is .Some(http_cfg) {
+        if http_cfg.get_str("endpoint") is .Some(ep) {
+            apply_endpoint(mut cfg, ep)?
+        }
+    }
+    if protocols.get_table("grpc") is .Some(grpc_cfg) {
+        cfg.grpc_enabled = true
+        if grpc_cfg.get_str("endpoint") is .Some(ep) {
+            apply_grpc_endpoint(mut cfg, ep)?
+        }
     }
     .Ok(())
 }

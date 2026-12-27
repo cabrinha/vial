@@ -87,7 +87,7 @@ priv fn request_body(req: http.WireRequest, rx: [u8]) -> [u8] {
 }
 
 @derive(Copy)
-priv struct ShardState {
+pub struct ShardState {
     pub stats: CollectorStats,
     pub batch: BatchProcessor,
     pub now_ms: u64,
@@ -121,11 +121,14 @@ priv fn write_http_resp(
 priv linear struct CollectorHandler {
     pub local: std.sync.Shared<std.sync.Mutex<ShardState>>,
     pub all_shards: Vec<std.sync.Shared<std.sync.Mutex<ShardState>>>,
+    pub forward_queue: std.sync.Shared<std.sync.Mutex<Vec<ForwardItem>>>,
+    pub forward_enabled: bool,
 }
 
 priv fn close_collector_handler(move h: CollectorHandler) {
-    let CollectorHandler { local, all_shards } = move h
+    let CollectorHandler { local, all_shards, forward_queue, forward_enabled: _ } = move h
     std.sync.Shared.release_mutex(move local)
+    std.sync.Shared.release_mutex(move forward_queue)
     all_shards.drain_with { move sh =>
         std.sync.Shared.release_mutex(move sh)
     }
@@ -177,6 +180,26 @@ impl http.Handler for CollectorHandler {
                 now_ms,
             )
         })
+        if h.forward_enabled && method == "POST" && resp.status == 200u16 {
+            let sig_opt: Option<SignalKind> = if path == "/v1/traces" {
+                .Some(.Traces)
+            } else if path == "/v1/metrics" {
+                .Some(.Metrics)
+            } else if path == "/v1/logs" {
+                .Some(.Logs)
+            } else {
+                .None
+            }
+            if sig_opt is .Some(sig) {
+                let is_json = content_type.contains("json")
+                let copy_buf = std.bytes.Bytes.with_capacity(body.len())
+                copy_buf.push_bytes(body)
+                let raw_vec = std.bytes.Bytes.into_vec(move copy_buf)
+                std.sync.Shared.with_mutex(h.forward_queue, { mut q =>
+                    q.push(ForwardItem { signal: sig, is_json, body: move raw_vec })
+                })
+            }
+        }
         write_http_resp(mut tx, req.head.method, date, close, move resp)
     }
 }
@@ -279,12 +302,35 @@ priv fn export_batch_events(exporters: [ExporterConfig], events: [FlushEvent]) n
     }
 }
 
+priv fn drain_and_forward(
+    shards: [std.sync.Shared<std.sync.Mutex<ShardState>>],
+    forward_queue: std.sync.Shared<std.sync.Mutex<Vec<ForwardItem>>>,
+    otlphttp_opt: Option<ExporterConfig>,
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let .Some(exp) = otlphttp_opt else { return }
+    let pending: Vec<ForwardItem> = std.sync.Shared.with_mutex(forward_queue, { mut q =>
+        std.mem.take(mut q)
+    })
+    if pending.is_empty() {
+        return
+    }
+    let (ok_cnt, err_cnt) = forward_otlphttp_items(exp, move pending)
+    if shards.len() > 0u64 {
+        std.sync.Shared.with_mutex(shards[0], { mut st =>
+            st.stats.forwarded_requests += ok_cnt
+            st.stats.forward_errors += err_cnt
+        })
+    }
+}
+
 priv fn run_batch_flusher(
     shards: [std.sync.Shared<std.sync.Mutex<ShardState>>],
     exporters: [ExporterConfig],
+    forward_queue: std.sync.Shared<std.sync.Mutex<Vec<ForwardItem>>>,
+    otlphttp_opt: Option<ExporterConfig>,
     stop: std.sync.Atomic<bool>,
     timeout_ms: u64,
-) needs { std.sys.Clock, std.sys.Stdio } {
+) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
     let sleep_ms = if timeout_ms > 50u64 || timeout_ms == 0u64 { 50u64 } else { timeout_ms }
     while !stop.load(.Acquire) {
         std.sys.Clock.sleep(std.time.millis(sleep_ms.to_i64()))
@@ -298,6 +344,7 @@ priv fn run_batch_flusher(
             })
             export_batch_events(exporters, flushed.view_of())
         }
+        drain_and_forward(shards, forward_queue, otlphttp_opt)
     }
     let final_ms = std.sys.Clock.now() / 1_000_000u64
     for sh in shards {
@@ -309,11 +356,14 @@ priv fn run_batch_flusher(
         })
         export_batch_events(exporters, flushed.view_of())
     }
+    drain_and_forward(shards, forward_queue, otlphttp_opt)
 }
 
 priv fn run_server(
     listeners: [std.os.BorrowedFd],
     shard_states: [std.sync.Shared<std.sync.Mutex<ShardState>>],
+    forward_queue: std.sync.Shared<std.sync.Mutex<Vec<ForwardItem>>>,
+    forward_enabled: bool,
     stop: std.sync.Atomic<bool>,
 ) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     let _ = try {
@@ -326,6 +376,8 @@ priv fn run_server(
                 CollectorHandler {
                     local: shard_states[idx].share(),
                     all_shards: clone_shard_refs(shard_states),
+                    forward_queue: forward_queue.share(),
+                    forward_enabled,
                 }
             },
             { move handler => close_collector_handler(move handler) },
@@ -410,13 +462,19 @@ priv fn run_main() -> u8 needs {
 
     let rw_endpoint_opt = find_prom_rw_endpoint(cfg.exporters.view_of())
     let has_scraper = !cfg.scrape_targets.is_empty() && rw_endpoint_opt is .Some(_)
+    let otlphttp_opt = find_otlphttp_exporter(cfg.exporters.view_of())
+    let forward_enabled = otlphttp_opt is .Some(_)
+    let forward_queue = std.sync.Shared.new_mutex(Vec.new<ForwardItem>())
+    defer std.sync.Shared.release_mutex(move forward_queue)
 
     scope {
         let sig_task = fork {
             run_signal_watcher(stop)
         }
         let flush_task = fork {
-            run_batch_flusher(flusher_shards.view_of(), cfg.exporters.view_of(), stop, cfg.batch.timeout_ms)
+            let fq = forward_queue.share()
+            run_batch_flusher(flusher_shards.view_of(), cfg.exporters.view_of(), fq, otlphttp_opt, stop, cfg.batch.timeout_ms)
+            std.sync.Shared.release_mutex(move fq)
         }
         let scrape_task = fork {
             if has_scraper {
@@ -425,12 +483,20 @@ priv fn run_main() -> u8 needs {
                 }
             }
         }
+        let grpc_task = fork {
+            if cfg.grpc_enabled {
+                run_grpc_server(cfg.grpc_port, cfg.batch, stop)
+            }
+        }
         let srv_task = fork {
-            run_server(listener_fds.view_of(), server_shards.view_of(), stop)
+            let sfq = forward_queue.share()
+            run_server(listener_fds.view_of(), server_shards.view_of(), sfq, forward_enabled, stop)
+            std.sync.Shared.release_mutex(move sfq)
         }
         sig_task.join_ok()
         flush_task.join_ok()
         scrape_task.join_ok()
+        grpc_task.join_ok()
         srv_task.join_ok()
     }
     0u8

@@ -374,3 +374,61 @@ process_cpu_seconds_total 1.5
     }
     assert compressed.len() > 0u64
 }
+
+test "otlp grpc handler counts traces, metrics, logs, and rejects invalid/unknown" {
+    let stats = CollectorStats.new()
+    let bp = BatchProcessor.new(BatchConfig.default(), 1000u64)
+
+    let tr = sample_traces_proto()?
+    assert handle_otlp_grpc_message(OTLP_GRPC_TRACES_PATH, tr.view_of(), mut stats, mut bp, 1000u64) is .Ok(.Traces)
+    assert stats.traces_requests == 1u64
+    assert stats.spans_received == 1u64
+
+    let mt = sample_metrics_proto()
+    assert handle_otlp_grpc_message(OTLP_GRPC_METRICS_PATH, mt.view_of(), mut stats, mut bp, 1000u64) is .Ok(.Metrics)
+    assert stats.metrics_requests == 1u64
+    assert stats.metrics_received == 5u64
+    assert stats.data_points_received == 6u64
+
+    let lg = sample_logs_proto()
+    assert handle_otlp_grpc_message(OTLP_GRPC_LOGS_PATH, lg.view_of(), mut stats, mut bp, 1000u64) is .Ok(.Logs)
+    assert stats.logs_requests == 1u64
+    assert stats.log_records_received == 2u64
+
+    let empty: Vec<u8> = []
+    assert handle_otlp_grpc_message("/unknown.Service/Method", empty.view_of(), mut stats, mut bp, 1000u64) is .Err(_)
+    let bad: Vec<u8> = [0xFFu8, 0xFFu8, 0xFFu8]
+    assert handle_otlp_grpc_message(OTLP_GRPC_METRICS_PATH, bad.view_of(), mut stats, mut bp, 1000u64) is .Err(_)
+    assert stats.errors == 2u64
+}
+
+test "yaml config parses grpc receiver and otlphttp exporter" {
+    let text = """
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  otlphttp:
+    endpoint: http://tempo.monitoring.svc.cluster.local:4318
+    compression: gzip
+service:
+  pipelines:
+    traces:
+      processors: [batch]
+      exporters: [otlphttp]
+"""
+    let cfg = match load_config_from_str(text, .Yaml) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cfg.grpc_enabled
+    assert cfg.grpc_port == 4317u16
+    assert find_otlphttp_exporter(cfg.exporters.view_of()) is .Some(_)
+}

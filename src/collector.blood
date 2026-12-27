@@ -18,6 +18,8 @@ pub struct CollectorStats {
     pub batches_flushed: u64 = 0u64,
     pub items_flushed: u64 = 0u64,
     pub bytes_flushed: u64 = 0u64,
+    pub forwarded_requests: u64 = 0u64,
+    pub forward_errors: u64 = 0u64,
     pub errors: u64 = 0u64,
 }
 
@@ -38,12 +40,14 @@ pub fn CollectorStats.merge(mut s: CollectorStats, other: CollectorStats) {
     s.batches_flushed += other.batches_flushed
     s.items_flushed += other.items_flushed
     s.bytes_flushed += other.bytes_flushed
+    s.forwarded_requests += other.forwarded_requests
+    s.forward_errors += other.forward_errors
     s.errors += other.errors
 }
 
 /// Encodes `s` as a JSON object string suitable for `GET /stats`.
 pub fn CollectorStats.to_json(s: CollectorStats) -> str {
-    "{\"traces_requests\":${s.traces_requests},\"spans_received\":${s.spans_received},\"metrics_requests\":${s.metrics_requests},\"metrics_received\":${s.metrics_received},\"data_points_received\":${s.data_points_received},\"logs_requests\":${s.logs_requests},\"log_records_received\":${s.log_records_received},\"batches_flushed\":${s.batches_flushed},\"items_flushed\":${s.items_flushed},\"bytes_flushed\":${s.bytes_flushed},\"errors\":${s.errors}}"
+    "{\"traces_requests\":${s.traces_requests},\"spans_received\":${s.spans_received},\"metrics_requests\":${s.metrics_requests},\"metrics_received\":${s.metrics_received},\"data_points_received\":${s.data_points_received},\"logs_requests\":${s.logs_requests},\"log_records_received\":${s.log_records_received},\"batches_flushed\":${s.batches_flushed},\"items_flushed\":${s.items_flushed},\"bytes_flushed\":${s.bytes_flushed},\"forwarded_requests\":${s.forwarded_requests},\"forward_errors\":${s.forward_errors},\"errors\":${s.errors}}"
 }
 
 /// Encodes `s` in Prometheus text exposition format suitable for `GET /metrics`.
@@ -78,6 +82,12 @@ pub fn CollectorStats.to_prometheus(s: CollectorStats) -> str {
     out.push("# HELP vial_bytes_flushed_total Total uncompressed bytes flushed by the batch processor.\n")
     out.push("# TYPE vial_bytes_flushed_total counter\n")
     out.push("vial_bytes_flushed_total ${s.bytes_flushed}\n")
+    out.push("# HELP vial_forwarded_requests_total Total OTLP/HTTP requests forwarded upstream.\n")
+    out.push("# TYPE vial_forwarded_requests_total counter\n")
+    out.push("vial_forwarded_requests_total ${s.forwarded_requests}\n")
+    out.push("# HELP vial_forward_errors_total Total failed upstream OTLP/HTTP forwards.\n")
+    out.push("# TYPE vial_forward_errors_total counter\n")
+    out.push("vial_forward_errors_total ${s.forward_errors}\n")
     out.push("# HELP vial_errors_total Total rejected OTLP or admin HTTP requests.\n")
     out.push("# TYPE vial_errors_total counter\n")
     out.push("vial_errors_total ${s.errors}\n")
@@ -186,7 +196,7 @@ priv fn sync_batch_stats(bp: BatchProcessor, mut stats: CollectorStats) {
 // Protobuf signal counting
 // ---------------------------------------------------------------------------
 
-priv fn count_trace_spans(req: otel.ExportTraceRequest) -> u64 {
+pub fn count_trace_spans(req: otel.ExportTraceRequest) -> u64 {
     let total: u64 = 0u64
     for rs in req.resource_spans {
         for ss in rs.scope_spans {
@@ -207,7 +217,7 @@ priv fn count_metric_data_points(data: vitals.MetricData) -> u64 {
     }
 }
 
-priv fn count_metrics_request(req: vitals.ExportMetricsRequest) -> (u64, u64) {
+pub fn count_metrics_request(req: vitals.ExportMetricsRequest) -> (u64, u64) {
     let metrics_count: u64 = 0u64
     let points_count: u64 = 0u64
     for rm in req.resource_metrics {
@@ -221,7 +231,7 @@ priv fn count_metrics_request(req: vitals.ExportMetricsRequest) -> (u64, u64) {
     (metrics_count, points_count)
 }
 
-priv fn count_log_records(req: vitals.ExportLogsRequest) -> u64 {
+pub fn count_log_records(req: vitals.ExportLogsRequest) -> u64 {
     let total: u64 = 0u64
     for rl in req.resource_logs {
         for sl in rl.scope_logs {

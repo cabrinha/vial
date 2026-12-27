@@ -1,0 +1,98 @@
+/// Async batch forwarder for the `otlphttp` exporter.
+/// Only populated when an `otlphttp` exporter is configured so non-forwarding
+/// pipelines (`nop`, `debug`) pay zero copy overhead on the ingestion hot path.
+namespace vial
+
+/// Raw telemetry payload queued for forwarding to an upstream `otlphttp` endpoint.
+pub struct ForwardItem {
+    pub signal: SignalKind,
+    pub is_json: bool,
+    pub body: Vec<u8>,
+}
+
+/// Returns the first configured `otlphttp` exporter, if any.
+pub fn find_otlphttp_exporter(exporters: [ExporterConfig]) -> Option<ExporterConfig> {
+    for exp in exporters {
+        if exp.kind == .OtlpHttp && !exp.endpoint.is_empty() {
+            return .Some(exp.clone())
+        }
+    }
+    .None
+}
+
+priv fn signal_otlp_path(signal: SignalKind) -> str {
+    match signal {
+        .Traces => "/v1/traces",
+        .Metrics => "/v1/metrics",
+        .Logs => "/v1/logs",
+    }
+}
+
+priv fn otlp_signal_url(endpoint: str, signal: SignalKind) -> str {
+    let base = endpoint.trim()
+    let path = signal_otlp_path(signal)
+    if base.ends_with("/") {
+        "${base[0..base.len() - 1u64]}$path"
+    } else {
+        "$base$path"
+    }
+}
+
+priv fn log_forward_json(level: str, msg: str, signal: SignalKind, status: u16) needs { std.sys.Clock, std.sys.Stdio } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    let sig = match signal {
+        .Traces => "traces",
+        .Metrics => "metrics",
+        .Logs => "logs",
+    }
+    let esc = json_escape(msg)
+    std.sys.Stdio.eprintln(
+        "{\"ts\":\"$ts\",\"level\":\"$level\",\"service\":\"vial\",\"component\":\"otlphttp\",\"signal\":\"$sig\",\"status\":$status,\"msg\":\"$esc\"}",
+    )
+}
+
+/// Forwards a batch of queued payloads to `exp.endpoint` over OTLP/HTTP.
+/// Returns `(succeeded, failed)` request counts.
+pub fn forward_otlphttp_items(exp: ExporterConfig, move items: Vec<ForwardItem>) -> (u64, u64) needs { http.Client, std.sys.Clock, std.sys.Stdio } {
+    let use_gzip = std.text.eq_ignore_ascii_case(exp.compression.trim(), "gzip")
+    let ok_count: u64 = 0u64
+    let err_count: u64 = 0u64
+
+    items.drain_with { move item =>
+        let url = otlp_signal_url(exp.endpoint, item.signal)
+        let ct = if item.is_json { "application/json" } else { "application/x-protobuf" }
+        let payload = if use_gzip {
+            std.compress.gzip.compress(item.body.view_of())
+        } else {
+            move item.body
+        }
+        let headers: Vec<(str, str)> = if use_gzip {
+            [("Content-Type", ct), ("Content-Encoding", "gzip")]
+        } else {
+            [("Content-Type", ct)]
+        }
+        let opts = http.RequestOptions { headers: move headers }
+        let resp_res: Result<http.ClientResponse, ()> = try {
+            .Ok(http.Client.post(url, .Bytes { data: move payload }, opts)?)
+        } catch {
+            err => {
+                log_forward_json("warn", "forward failed: $url: $err", item.signal, 0u16)
+                .Err(())
+            },
+        }
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    ok_count += 1u64
+                } else {
+                    err_count += 1u64
+                    log_forward_json("warn", "forward HTTP ${resp.status}: $url", item.signal, resp.status)
+                }
+            },
+            .Err(_) => {
+                err_count += 1u64
+            },
+        }
+    }
+    (ok_count, err_count)
+}

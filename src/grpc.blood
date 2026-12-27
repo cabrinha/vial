@@ -1,0 +1,175 @@
+/// Pure-Blood OTLP/gRPC collector receiver (`:4317`) supporting Traces, Metrics,
+/// and Logs over HTTP/2 using first-party `pkg/grpc` and `pkg/http`.
+namespace vial
+
+/// Standard OTLP/gRPC TraceService export RPC path.
+pub const OTLP_GRPC_TRACES_PATH: str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+/// Standard OTLP/gRPC MetricsService export RPC path.
+pub const OTLP_GRPC_METRICS_PATH: str = "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+/// Standard OTLP/gRPC LogsService export RPC path.
+pub const OTLP_GRPC_LOGS_PATH: str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+
+/// Pure handler for a single OTLP/gRPC unary Export payload.
+/// Updates `stats` and `batch`, returning `Ok(SignalKind)` for accepted payloads.
+pub fn handle_otlp_grpc_message(
+    path: str,
+    payload: [u8],
+    mut stats: CollectorStats,
+    mut batch: BatchProcessor,
+    now_ms: u64,
+) -> Result<SignalKind, grpc.Status> {
+    if path == OTLP_GRPC_TRACES_PATH {
+        let req = try {
+            otel.decode_export_trace_request(payload)?
+        } catch {
+            err => {
+                stats.errors += 1u64
+                return .Err(grpc.Status.invalid_argument("invalid trace protobuf: $err"))
+            },
+        }
+        let spans = count_trace_spans(req)
+        stats.traces_requests += 1u64
+        stats.spans_received += spans
+        let _ = batch.enqueue(.Traces, spans, payload.len(), now_ms)
+        sync_batch_stats(batch, mut stats)
+        return .Ok(.Traces)
+    }
+    if path == OTLP_GRPC_METRICS_PATH {
+        let req = try {
+            vitals.decode_export_metrics_request(payload)?
+        } catch {
+            err => {
+                stats.errors += 1u64
+                return .Err(grpc.Status.invalid_argument("invalid metrics protobuf: $err"))
+            },
+        }
+        let (metrics_count, points_count) = count_metrics_request(req)
+        stats.metrics_requests += 1u64
+        stats.metrics_received += metrics_count
+        stats.data_points_received += points_count
+        let _ = batch.enqueue(.Metrics, points_count, payload.len(), now_ms)
+        sync_batch_stats(batch, mut stats)
+        return .Ok(.Metrics)
+    }
+    if path == OTLP_GRPC_LOGS_PATH {
+        let req = try {
+            vitals.decode_export_logs_request(payload)?
+        } catch {
+            err => {
+                stats.errors += 1u64
+                return .Err(grpc.Status.invalid_argument("invalid logs protobuf: $err"))
+            },
+        }
+        let records = count_log_records(req)
+        stats.logs_requests += 1u64
+        stats.log_records_received += records
+        let _ = batch.enqueue(.Logs, records, payload.len(), now_ms)
+        sync_batch_stats(batch, mut stats)
+        return .Ok(.Logs)
+    }
+    stats.errors += 1u64
+    .Err(grpc.Status.unimplemented("unknown gRPC method: $path"))
+}
+
+priv fn is_otlp_grpc_path(path: str) -> bool {
+    path == OTLP_GRPC_TRACES_PATH || path == OTLP_GRPC_METRICS_PATH || path == OTLP_GRPC_LOGS_PATH
+}
+
+/// `grpc.ServerHandler` implementation routing OTLP/gRPC RPCs into `vial`.
+/// Holds `Discard`-compatible state directly for `grpc.ServerConnection.new`.
+pub struct OtlpGrpcHandler {
+    pub stats: CollectorStats,
+    pub batch: BatchProcessor,
+}
+
+impl grpc.ServerHandler for OtlpGrpcHandler {
+    fn start(mut _h: OtlpGrpcHandler, mut call: grpc.ServerCall) fails { grpc.Status } {
+        if !is_otlp_grpc_path(call.path()) {
+            fail grpc.Status.unimplemented("unknown gRPC method: ${call.path()}")
+        }
+        call.send_initial_metadata(grpc.Metadata.new())?
+    }
+
+    fn message(mut h: OtlpGrpcHandler, mut call: grpc.ServerCall, payload: Vec<u8>) fails { grpc.Status } {
+        match handle_otlp_grpc_message(call.path(), payload.view_of(), mut h.stats, mut h.batch, 0u64) {
+            .Ok(_) => {
+                let empty: Vec<u8> = []
+                call.send_message(move empty)?
+            },
+            .Err(status) => fail status,
+        }
+    }
+
+    fn half_close(mut _h: OtlpGrpcHandler, mut call: grpc.ServerCall) fails { grpc.Status } {
+        call.finish(grpc.Status.ok())
+    }
+
+    fn cancel(mut _h: OtlpGrpcHandler, mut _call: grpc.ServerCall, _cause: grpc.CancelCause) {
+        let _ = 0u64
+    }
+}
+
+priv fn serve_one_grpc_conn(
+    move client_fd: std.os.Fd,
+    batch_cfg: BatchConfig,
+    now_ms: u64,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let sock_res: Result<http.H2Socket, ()> = try {
+        .Ok(http.H2Socket.accept(move client_fd, http.H2Config {})?)
+    } catch {
+        _ => .Err(()),
+    }
+    let .Ok(socket) = sock_res else { return }
+    let handler = OtlpGrpcHandler {
+        stats: CollectorStats.new(),
+        batch: BatchProcessor.new(batch_cfg, now_ms),
+    }
+    let conn = grpc.ServerConnection.new(move socket, move handler)
+    while !conn.is_closed() && !stop.load(.Acquire) {
+        let wait_until = std.sys.Clock.now() + 100_000_000u64
+        conn.poll(wait_until)
+    }
+    conn.close()
+}
+
+/// Runs the OTLP/gRPC listener on `0.0.0.0:<port>` until `stop` becomes true.
+pub fn run_grpc_server(
+    port: u16,
+    batch_cfg: BatchConfig,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr { addr: 0u32 }, port)
+    let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128i32 }
+    let listener = std.sys.Net.listen(addr, opts) catch {
+        std.sys.IoError { .. } => {
+            log_json("error", "failed to bind OTLP/gRPC on 0.0.0.0:$port")
+            return
+        },
+    }
+    let nb_ok = try {
+        std.sys.Net.set_nonblocking(listener, true)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            log_json("error", "failed to set OTLP/gRPC listener non-blocking")
+            false
+        },
+    }
+    if !nb_ok {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    log_json("info", "gRPC listening on 0.0.0.0:$port")
+    while !stop.load(.Acquire) {
+        let accepted = std.sys.Net.accept_nonblocking(listener) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Clock.sleep(std.time.millis(10i64))
+                continue
+            },
+        }
+        let now_ms = std.sys.Clock.now() / 1_000_000u64
+        serve_one_grpc_conn(move accepted, batch_cfg, now_ms, stop)
+    }
+    std.sys.Net.close_quiet(move listener)
+}

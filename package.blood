@@ -2,12 +2,13 @@
 /// supporting Protobuf and JSON with optional gzip decompression.
 Package {
     name: "vial"
-    version: "0.3.4"
+    version: "0.4.0"
     toolchain: "0.0.23"
     entry: "vial.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Random, .Scheduler]
     deps: [
+        Dep { name: "grpc", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "snappy", source: .Blood }
