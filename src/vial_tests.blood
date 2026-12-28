@@ -432,3 +432,34 @@ service:
     assert cfg.grpc_port == 4317u16
     assert find_otlphttp_exporter(cfg.exporters.view_of()) is .Some(_)
 }
+
+test "yaml config parses standard receivers.prometheus.config.scrape_configs" {
+    let text = """
+receivers:
+  prometheus:
+    config:
+      global:
+        scrape_interval: 30s
+      scrape_configs:
+        - job_name: vial-self
+          static_configs:
+            - targets: ["127.0.0.1:4318"]
+        - job_name: vial-blocky
+          metrics_path: /metrics
+          static_configs:
+            - targets: ["blocky.base.svc.cluster.local:4000"]
+"""
+    let cfg = match load_config_from_str(text, .Yaml) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            return
+        },
+    }
+    assert cfg.scrape_interval_ms == 30_000u64
+    assert cfg.scrape_targets.len() == 2u64
+    assert cfg.scrape_targets[0].job == "vial-self"
+    assert cfg.scrape_targets[0].url == "http://127.0.0.1:4318/metrics"
+    assert cfg.scrape_targets[1].job == "vial-blocky"
+    assert cfg.scrape_targets[1].url == "http://blocky.base.svc.cluster.local:4000/metrics"
+}

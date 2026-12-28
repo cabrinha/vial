@@ -313,8 +313,60 @@ priv fn apply_grpc_endpoint(mut cfg: VialConfig, endpoint: str) -> Result<(), st
     .Ok(())
 }
 
+priv fn yaml_load_prom_job(doc: yaml.Doc, job_node: yaml.NodeId, mut cfg: VialConfig) {
+    let job = yaml_str_field(doc, job_node, "job_name") ?? ""
+    let path = yaml_str_field(doc, job_node, "metrics_path") ?? "/metrics"
+    let scheme = yaml_str_field(doc, job_node, "scheme") ?? "http"
+    let .Some(sc_seq) = yaml_child(doc, job_node, "static_configs") else { return }
+    if doc.kind(sc_seq) != .Seq {
+        return
+    }
+    let sc_opt = doc.first_child(sc_seq)
+    while sc_opt is .Some(sc_cur) {
+        let sc = doc.resolve(sc_cur) ?? sc_cur
+        if yaml_child(doc, sc, "targets") is .Some(t_seq) {
+            let targets = yaml_str_list(doc, t_seq)
+            for t in targets {
+                let url = if t.starts_with("http://") || t.starts_with("https://") {
+                    t.clone()
+                } else {
+                    "$scheme://$t$path"
+                }
+                cfg.scrape_targets.push(ScrapeTarget {
+                    job: job.clone(),
+                    url: move url,
+                    instance: t.clone(),
+                })
+            }
+        }
+        sc_opt = doc.next_child(sc_seq, sc_cur)
+    }
+}
+
+priv fn yaml_load_prometheus_receiver(doc: yaml.Doc, receivers: yaml.NodeId, mut cfg: VialConfig) -> Result<(), str> {
+    let .Some(prom) = yaml_child(doc, receivers, "prometheus") else { return .Ok(()) }
+    let .Some(pcfg) = yaml_child(doc, prom, "config") else { return .Ok(()) }
+    if yaml_child(doc, pcfg, "global") is .Some(glob) {
+        if yaml_str_field(doc, glob, "scrape_interval") is .Some(iv) {
+            cfg.scrape_interval_ms = parse_duration_ms(iv)?
+        }
+    }
+    let .Some(jobs_seq) = yaml_child(doc, pcfg, "scrape_configs") else { return .Ok(()) }
+    if doc.kind(jobs_seq) != .Seq {
+        return .Ok(())
+    }
+    let cur_opt = doc.first_child(jobs_seq)
+    while cur_opt is .Some(cur) {
+        let job_node = doc.resolve(cur) ?? cur
+        yaml_load_prom_job(doc, job_node, mut cfg)
+        cur_opt = doc.next_child(jobs_seq, cur)
+    }
+    .Ok(())
+}
+
 priv fn yaml_load_receivers(doc: yaml.Doc, root: yaml.NodeId, mut cfg: VialConfig) -> Result<(), str> {
     let .Some(receivers) = yaml_child(doc, root, "receivers") else { return .Ok(()) }
+    yaml_load_prometheus_receiver(doc, receivers, mut cfg)?
     let .Some(otlp) = yaml_child(doc, receivers, "otlp") else { return .Ok(()) }
     let .Some(protocols) = yaml_child(doc, otlp, "protocols") else { return .Ok(()) }
     if yaml_child(doc, protocols, "http") is .Some(http_cfg) {
