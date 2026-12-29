@@ -1,5 +1,7 @@
 # vial
 
+[![BloodPkg](https://bloodpkg.org/badge/cabrinha/vial.svg)](https://bloodpkg.org/pkg/cabrinha/vial/)
+
 **A tiny, fast, pure-Blood OpenTelemetry (OTLP/HTTP) collector for Traces, Metrics, and Logs.**
 
 `vial` speaks the standard OTLP/HTTP wire protocol (Protobuf and JSON, with optional `gzip` decompression), loads **YAML**, **JSON**, and **TOML** configs matching Go `otel-collector`'s pipeline schema, batches signals per shard with zero cross-shard lock contention on the hot path, and ships as a **1.8 MB** static-friendly binary using **~4 MB RSS** under load.
